@@ -213,6 +213,135 @@ describe("Home", () => {
     expect(screen.getByText("やることはありません")).toBeTruthy();
   });
 
+  it("adds an item with a link, completes it in place, and reopens it from the done list after a reload", async () => {
+    // A server that keeps what it is sent, as the real one does.
+    let list = [todo("plain")];
+    const mock = serve((method, url, body) => {
+      if (method === "POST") {
+        const created = todo("pickup", body as Partial<Todo>);
+        list = [created, ...list];
+        return json(created, 201);
+      }
+      if (method === "PATCH") {
+        const done = (body as { done: boolean }).done;
+        list = list.map((one) =>
+          url.endsWith(`/${one.id}`)
+            ? { ...one, done_at: done ? "2026-09-26T00:00:00.000Z" : null }
+            : one,
+        );
+        return json(list.find((one) => url.endsWith(`/${one.id}`)));
+      }
+      return json(list);
+    });
+    const patches = () =>
+      mock.mock.calls
+        .filter(([, init]) => init?.method === "PATCH")
+        .map(([url, init]) => [url, init!.body]);
+    render(Home);
+    await loaded();
+
+    const title = screen.getByRole("textbox", { name: "新しい ToDo" });
+    await fireEvent.input(title, { target: { value: "架空の書類を受け取る" } });
+    const more = screen.getByText("リンク・期日・メモ");
+    await fireEvent.click(more);
+    expect(more.closest("details")!.open).toBe(true);
+    await fireEvent.input(screen.getByLabelText("リンク"), {
+      target: { value: "https://example.com/pickup" },
+    });
+    await fireEvent.input(screen.getByLabelText("期日"), {
+      target: { value: "2026-10-01" },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "追加" }));
+
+    const link = await screen.findByRole("link", {
+      name: /架空の書類を受け取る/,
+    });
+    expect(link.getAttribute("href")).toBe("https://example.com/pickup");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect((title as HTMLInputElement).value).toBe("");
+
+    const box = screen.getByRole("checkbox", {
+      name: "完了: 架空の書類を受け取る",
+    }) as HTMLInputElement;
+    await fireEvent.click(box);
+    await waitFor(() => expect(box.closest("li")?.dataset.done).toBe("true"));
+    expect(patches()).toEqual([["/api/todos/pickup", '{"done":true}']]);
+
+    cleanup();
+    render(Home);
+    await loaded();
+    const folded = screen.getByText("完了済み 1件");
+    const done = folded.closest("details")!;
+    expect(done.open).toBe(false);
+    expect(screen.getByText("架空の書類を受け取る").closest("details")).toBe(
+      done,
+    );
+    await fireEvent.click(folded);
+    expect(done.open).toBe(true);
+    const again = within(done).getByRole("checkbox", {
+      name: "完了: 架空の書類を受け取る",
+    }) as HTMLInputElement;
+    expect(again.checked).toBe(true);
+
+    await fireEvent.click(again);
+    await waitFor(() =>
+      expect(again.closest("li")?.dataset.done).toBe("false"),
+    );
+    expect(again.checked).toBe(false);
+    expect(patches()[1]).toEqual(["/api/todos/pickup", '{"done":false}']);
+    expect(list.find((one) => one.id === "pickup")?.done_at).toBeNull();
+  });
+
+  it("a rejected link keeps the typed text, and the item is not sent", async () => {
+    const mock = serve(() => json(TODOS));
+    render(Home);
+    await loaded();
+    const title = screen.getByRole("textbox", { name: "新しい ToDo" });
+    await fireEvent.input(title, { target: { value: "架空のリンク違い" } });
+    await fireEvent.click(screen.getByText("リンク・期日・メモ"));
+    const link = screen.getByLabelText("リンク") as HTMLInputElement;
+    await fireEvent.input(link, {
+      target: { value: "ftp://example.com/file" },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "追加" }));
+
+    // The browser refuses the submit first.
+    expect(link.validity.valid).toBe(false);
+    expect(mock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(
+      false,
+    );
+    expect(screen.queryByText("架空のリンク違い")).toBeNull();
+    expect((title as HTMLInputElement).value).toBe("架空のリンク違い");
+  });
+
+  it("loading, empty and error states recover", async () => {
+    let mode: "loading" | "empty" | "error" | "real" = "loading";
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => (release = resolve));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async () => {
+        if (mode === "loading") await pending;
+        if (mode === "error")
+          return json({ error: "io: stub", code: "io" }, 500);
+        return json(mode === "real" ? TODOS : []);
+      }),
+    );
+    render(Home);
+    expect(screen.getByText("読み込み中…")).toBeTruthy();
+    mode = "empty";
+    release();
+    expect(await screen.findByText("やることはありません")).toBeTruthy();
+
+    mode = "error";
+    cleanup();
+    render(Home);
+    expect(await screen.findByText("読み込みに失敗しました")).toBeTruthy();
+    mode = "real";
+    await fireEvent.click(screen.getByRole("button", { name: "再試行" }));
+    await loaded();
+  });
+
   it("reloads when the tab becomes visible again", async () => {
     const mock = serve(() => json(TODOS));
     render(Home);

@@ -169,17 +169,19 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --locked
 python3 -m unittest discover -s tests -p "test_*.py"
+python3 -m unittest discover -s bin -p "test_*.py"
 cargo build --locked
-npx --prefix client playwright install chromium
-npm --prefix client run test:e2e
 docker build -t todo-list:test .
 bash tests/smoke-image.sh todo-list:test
 ```
 
 The smoke test needs `curl` and `jq` and exercises the image with an empty volume.
-The browser tests start `target/debug/todo-list` on port 5187 with a temporary data directory,
-seed fictional items and remove the directory afterwards.
-Set `E2E_EVIDENCE_DIR` to keep screenshots and layout measurements.
+`npm test` covers the page in jsdom. What only a browser engine shows (layout, resolved colors,
+keyboard focus) is covered by `tests/page.rs`, which `cargo test` runs: it starts the binary on a
+free port with a temporary data directory, seeds fictional items and drives one
+chrome-headless-shell through chromedriver, one test after another. On the first run
+`bin/browser` downloads both, of the Chrome for Testing version it pins, into
+`~/.cache/chrome-for-testing/`. Set `SHOTS=<directory>` to keep pictures of the list.
 
 A `vMAJOR.MINOR.PATCH` tag that matches `Cargo.toml` starts the release workflow:
 
