@@ -159,8 +159,9 @@ async fn seeded(page: &Page) -> Server {
 
 // ---- the tests ----
 
-/// The widths and heights of the windows the list is looked at in.
-const LOOKS: [(u32, u32); 3] = [(375, 812), (320, 640), (1280, 720)];
+/// The widths and heights of the windows the list is looked at in, and the least number of
+/// items wholly in sight under the header in each.
+const LOOKS: [(u32, u32, u64); 3] = [(375, 812, 7), (320, 640, 4), (1280, 720, 6)];
 
 /// What the list shows once it is there; null until then.
 const LIST_JS: &str = "
@@ -178,7 +179,7 @@ const LIST_JS: &str = "
     };";
 
 async fn list_flows_with_the_page(page: Arc<Page>, server: Arc<Server>) {
-    for (width, height) in LOOKS {
+    for (width, height, least) in LOOKS {
         for theme in ["dark", "light"] {
             let look = format!("{width}x{height} {theme}");
             page.look(theme, width, height).await;
@@ -199,7 +200,6 @@ async fn list_flows_with_the_page(page: Arc<Page>, server: Arc<Server>) {
             assert_eq!(list["overdue"], overdue, "{look}: the colour of 期限切れ");
             let first = list["firstTop"].as_f64().unwrap();
             assert!(first <= 200.0, "{look}: the first item is at {first}px");
-            let least = if height >= 720 { 6 } else { 4 };
             let visible = list["visible"].as_u64().unwrap();
             assert!(
                 visible >= least,
