@@ -58,7 +58,7 @@ created_at: 2026-09-26T07:00:00.000Z
 updated_at: 2026-09-26T07:00:00.000Z
 done_at: null
 ---
-Optional memo in Markdown.
+Optional short plain-text memo.
 ```
 
 | Field | Meaning |
@@ -108,8 +108,9 @@ claude mcp add --transport http todo-list http://127.0.0.1:3000/mcp
 | `todo_complete` | `id` | The saved to-do with `done_at`. |
 
 Invalid arguments come back as a tool error with the same `error` and `code` as the HTTP API.
-The server's MCP instructions ask agents to set `source` to their own name and to give a
-tappable `url` when there is one.
+The server's MCP instructions ask agents to keep `title` short, leave `body` empty unless a
+1–3 line plain-text memo is needed, optionally set a short `source`, and include a tappable `url`
+when there is one.
 
 ## Backup and restore
 

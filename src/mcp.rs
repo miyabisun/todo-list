@@ -16,9 +16,11 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 const INSTRUCTIONS: &str = "A list of things the human user must do by hand. \
-When the user asks to add something to their ToDo, call todo_add with a short title, \
-a url the user can tap to act (http/https only), an optional due date (YYYY-MM-DD), \
-source naming you or your app, and a body memo with any details. \
+When the user asks to add something to their ToDo, call todo_add with a short, easy-to-read \
+one-line title (do not pack in details, notes, or version numbers), an optional http/https url \
+the user can tap to act, an optional due date (YYYY-MM-DD), an optional short source name, \
+and an optional plain-text body (leave empty by default; only add 1-3 short lines without \
+Markdown syntax when really needed). \
 Use todo_list/todo_get to read, todo_update to edit, todo_complete when it is done.";
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -42,7 +44,7 @@ pub struct List {
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Add {
-    /// One short line saying what the user has to do.
+    /// One short, easy-to-read line saying what the user has to do (do not pack in details, notes, or version numbers).
     pub title: String,
     /// http(s) link that opens where the user acts.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,10 +52,10 @@ pub struct Add {
     /// Due date as YYYY-MM-DD.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
-    /// Who registered it, e.g. the agent or app name.
+    /// Optional short name of who registered it (e.g. app or agent name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Optional Markdown memo.
+    /// Optional plain-text memo (no Markdown syntax). Leave empty by default; only add 1-3 short lines when needed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
 }
@@ -66,6 +68,7 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::E
 #[serde(deny_unknown_fields)]
 pub struct Update {
     pub id: String,
+    /// One short, easy-to-read line (do not pack in details, notes, or version numbers).
     pub title: Option<String>,
     /// null clears the link.
     #[serde(default, deserialize_with = "present")]
@@ -75,11 +78,11 @@ pub struct Update {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Option<String>")]
     pub due: Option<Value>,
-    /// null clears the source.
+    /// Optional short name; null clears the source.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Option<String>")]
     pub source: Option<Value>,
-    /// Replaces the whole memo.
+    /// Replaces the whole memo. Plain text only (no Markdown syntax); leave empty or keep to 1-3 short lines.
     pub body: Option<String>,
     /// false reopens a completed item.
     pub done: Option<bool>,
@@ -170,7 +173,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Add a ToDo for the user. Only title is required. The server assigns the id; returns the saved item."
+        description = "Add a ToDo for the user. Only title is required (keep it short and readable; leave body empty unless 1-3 short plain-text lines are needed). The server assigns the id; returns the saved item."
     )]
     fn todo_add(&self, Parameters(a): Parameters<Add>) -> CallToolResult {
         let fields = serde_json::to_value(&a).expect("arguments serialize");
@@ -178,7 +181,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Change fields of a ToDo. Omitted fields stay; url/due/source null clears; body replaces the memo; done:false reopens."
+        description = "Change fields of a ToDo. Omitted fields stay; url/due/source null clears; body replaces the plain-text memo; done:false reopens."
     )]
     fn todo_update(&self, Parameters(a): Parameters<Update>) -> CallToolResult {
         let id = a.id.clone();
