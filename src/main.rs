@@ -3,7 +3,7 @@ mod port;
 
 use std::{error::Error, net::SocketAddr};
 
-use todo_list::store::Store;
+use todo_list::{notify, store::Store};
 use tokio::net::TcpListener;
 use tracing::info;
 
@@ -13,11 +13,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let data_dir = std::env::var_os("APP_DATA_DIR").unwrap_or_else(|| "data/todos".into());
     let store = Store::open(data_dir)?;
+    let notifier = notify::Notifier::new(notify::webhook_url_from_env()?);
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], port::from_env()?));
     let listener = TcpListener::bind(bind_addr).await?;
-    info!(%bind_addr, data_dir = %store.dir().display(), "server listening");
+    info!(
+        %bind_addr,
+        data_dir = %store.dir().display(),
+        discord_notify = notifier.is_configured(),
+        "server listening"
+    );
 
-    axum::serve(listener, todo_list::app(store))
+    axum::serve(listener, todo_list::app_with_notifier(store, notifier))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 

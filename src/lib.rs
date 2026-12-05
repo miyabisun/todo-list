@@ -1,5 +1,6 @@
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 pub mod mcp;
+pub mod notify;
 pub mod store;
 pub mod todo;
 
@@ -8,8 +9,9 @@ use axum::{
     extract::{Path, Query, State},
     http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
+use notify::{Notifier, NotifyOutcome};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 use store::Store;
@@ -23,12 +25,13 @@ pub enum Error {
     NotFound(String),
     Invalid(String),
     Io(String),
+    Notify(String),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotFound(m) | Self::Invalid(m) | Self::Io(m) => f.write_str(m),
+            Self::NotFound(m) | Self::Invalid(m) | Self::Io(m) | Self::Notify(m) => f.write_str(m),
         }
     }
 }
@@ -48,6 +51,7 @@ impl Error {
             Self::NotFound(_) => "not_found",
             Self::Invalid(_) => "invalid",
             Self::Io(_) => "io",
+            Self::Notify(_) => "notify_failed",
         }
     }
 }
@@ -58,6 +62,7 @@ impl IntoResponse for Error {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Notify(_) => StatusCode::BAD_GATEWAY,
         };
         (
             status,
@@ -67,25 +72,40 @@ impl IntoResponse for Error {
     }
 }
 
-type Shared = State<Arc<Store>>;
+#[derive(Clone)]
+struct AppState {
+    store: Arc<Store>,
+    notifier: Notifier,
+}
+
+type Shared = State<AppState>;
 
 pub fn app(store: Store) -> Router {
+    app_with_notifier(store, Notifier::disabled())
+}
+
+pub fn app_with_notifier(store: Store, notifier: Notifier) -> Router {
     let store = Arc::new(store);
+    let state = AppState {
+        store: store.clone(),
+        notifier,
+    };
     let api = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/todos", get(list).post(create))
         .route("/todos/{id}", get(fetch).patch(update).delete(remove))
         .route("/snapshot", get(snapshot))
+        .route("/notify", post(notify_discord))
         .fallback(not_found);
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/api", axum::routing::any(not_found))
         .route("/api/", axum::routing::any(not_found))
         .nest("/api", api)
-        .merge(mcp::endpoint(store.clone()))
+        .merge(mcp::endpoint(store))
         .fallback_service(get(ui))
         .layer(TraceLayer::new_for_http())
-        .with_state(store)
+        .with_state(state)
 }
 
 /// `done=true|false` filters; omitted lists open items first, then done ones.
@@ -103,16 +123,17 @@ async fn list(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<Todo>>, Error> {
     Ok(Json(
-        s.list(done_filter(q.get("done").map(String::as_str))?)?,
+        s.store
+            .list(done_filter(q.get("done").map(String::as_str))?)?,
     ))
 }
 
 async fn create(State(s): Shared, Json(v): Json<Value>) -> Result<(StatusCode, Json<Todo>), Error> {
-    Ok((StatusCode::CREATED, Json(s.create(&v)?)))
+    Ok((StatusCode::CREATED, Json(s.store.create(&v)?)))
 }
 
 async fn fetch(State(s): Shared, Path(id): Path<String>) -> Result<Json<Todo>, Error> {
-    Ok(Json(s.get(&id)?))
+    Ok(Json(s.store.get(&id)?))
 }
 
 async fn update(
@@ -120,16 +141,21 @@ async fn update(
     Path(id): Path<String>,
     Json(v): Json<Value>,
 ) -> Result<Json<Todo>, Error> {
-    Ok(Json(s.update(&id, &v)?))
+    Ok(Json(s.store.update(&id, &v)?))
 }
 
 async fn remove(State(s): Shared, Path(id): Path<String>) -> Result<StatusCode, Error> {
-    s.delete(&id)?;
+    s.store.delete(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn snapshot(State(s): Shared) -> Result<Json<Value>, Error> {
-    Ok(Json(json!({"files": s.snapshot()?})))
+    Ok(Json(json!({"files": s.store.snapshot()?})))
+}
+
+async fn notify_discord(State(s): Shared) -> Result<Json<NotifyOutcome>, Error> {
+    let open = s.store.list(Some(false))?;
+    Ok(Json(s.notifier.send_open_todos(&open).await?))
 }
 
 async fn not_found() -> Error {
