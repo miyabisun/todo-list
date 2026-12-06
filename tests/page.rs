@@ -1,45 +1,78 @@
 //! The page of the real binary in a real browser, for what only a browser's engine shows:
 //! where things lie and how big they are, the colours the theme resolves to, and the focus as
-//! the keyboard moves it. The rest of the page is tested in jsdom (client/src/**/*.test.ts).
+//! the keyboard moves it. The rest of the page is tested in happy-dom (client/src/**/*.test.ts).
 //!
-//! One browser and one server at a time: the tests run one after another, in the order they
-//! are written. The server (the binary, with the page built into it) runs on a free port with
-//! a temporary data directory, holding fictional items only; after a test that failed, the
-//! next one gets a server of its own. `cargo test --test page -- <words>` runs the tests whose
-//! titles hold any of the words; `--skip <words>` leaves those out; SHOTS=<directory> saves
-//! pictures of the list for a person to look at.
+//! One `chrome-headless-shell` browser is shared across all tests, running up to four isolated
+//! `BrowserContext`s in parallel. Read-only layout tests share one seeded server on a free port
+//! with a temporary data directory; mutating tests get an isolated seeded server of their own so
+//! concurrent runs never interfere. Set `CHROME_CDP_URL=ws://...` to reuse an already running
+//! browser, and `SHOTS=<directory>` to save pictures of the list. `cargo test --test page --
+//! <words>` runs the tests whose titles hold any of the words; `--skip <words>` leaves those out.
 #![allow(clippy::unwrap_used)] // helpers outside #[test] fns
 use serde_json::Value;
 use std::{
     future::Future,
     pin::Pin,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitCode, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 
-use browser::{AGAIN, Page, TRIES, free_port};
+use browser::{AGAIN, Browser, Page, TRIES, free_port};
 
 #[path = "support/browser.rs"]
 mod browser;
+#[path = "support/cdp.rs"]
+mod cdp;
+
+/// Maximum number of concurrent `BrowserContext`s sharing the single browser process.
+const CONCURRENCY: usize = 4;
 
 type Run = Pin<Box<dyn Future<Output = ()> + Send>>;
-/// A test: its title, and what it does on the page and the server.
-type Test = (&'static str, fn(Arc<Page>, Arc<Server>) -> Run);
 
-macro_rules! test {
+/// A test: its title, whether it mutates server data, and what it runs on the page and server.
+struct Test {
+    title: &'static str,
+    mutates: bool,
+    run: fn(Arc<Page>, Arc<Server>) -> Run,
+}
+
+macro_rules! readonly_test {
     ($title:literal, $test:ident) => {
-        ($title, |page, server| Box::pin($test(page, server)))
+        Test {
+            title: $title,
+            mutates: false,
+            run: |page, server| Box::pin($test(page, server)),
+        }
     };
 }
 
-/// The tests, in the order they run.
+macro_rules! mutating_test {
+    ($title:literal, $test:ident) => {
+        Test {
+            title: $title,
+            mutates: true,
+            run: |page, server| Box::pin($test(page, server)),
+        }
+    };
+}
+
+/// The tests, run concurrently across isolated `BrowserContext`s (up to `CONCURRENCY`).
 const TESTS: &[Test] = &[
-    test!(
-        "the list flows with the page in each width and theme",
-        list_flows_with_the_page
+    readonly_test!(
+        "375x812: the list flows with the page in each theme",
+        list_flows_375x812
     ),
-    test!(
+    readonly_test!(
+        "320x640: the list flows with the page in each theme",
+        list_flows_320x640
+    ),
+    readonly_test!(
+        "1280x720: the list flows with the page in each theme",
+        list_flows_1280x720
+    ),
+    mutating_test!(
         "keyboard adds an item and focus stays visible",
         keyboard_adds_an_item
     ),
@@ -144,9 +177,8 @@ async fn answers(http: &reqwest::Client, base: &str, child: &mut Child) -> bool 
     }
 }
 
-/// Starts a server and lays out the fictional items in it.
-async fn seeded(page: &Page) -> Server {
-    let server = Server::start().await;
+/// Lays out the fictional items in `server` through `page`.
+async fn seed(page: &Page, server: &Server) {
     page.open(&server.url("/healthz")).await;
     let statuses = page.js(SEED_JS, Value::Null).await;
     let statuses = statuses.as_array().unwrap();
@@ -154,14 +186,9 @@ async fn seeded(page: &Page) -> Server {
         statuses.iter().all(|status| status == 201),
         "the items were not all added: {statuses:?}"
     );
-    server
 }
 
 // ---- the tests ----
-
-/// The widths and heights of the windows the list is looked at in, and the least number of
-/// items wholly in sight under the header in each.
-const LOOKS: [(u32, u32, u64); 3] = [(375, 812, 7), (320, 640, 4), (1280, 720, 6)];
 
 /// What the list shows once it is there; null until then.
 const LIST_JS: &str = "
@@ -178,43 +205,55 @@ const LIST_JS: &str = "
       link: link && todo.box(link),
     };";
 
-async fn list_flows_with_the_page(page: Arc<Page>, server: Arc<Server>) {
-    for (width, height, least) in LOOKS {
-        for theme in ["dark", "light"] {
-            let look = format!("{width}x{height} {theme}");
-            page.look(theme, width, height).await;
-            page.open(&server.url("/")).await;
-            let list = page
-                .until(&format!("{look}: the list"), LIST_JS, Value::Null)
-                .await;
-            assert_eq!(
-                list["documentWidth"], width,
-                "{look}: the page spills sideways"
-            );
-            let (background, overdue) = if theme == "dark" {
-                ("rgb(25, 25, 25)", "rgb(255, 107, 107)")
-            } else {
-                ("rgb(250, 246, 239)", "rgb(156, 43, 29)")
-            };
-            assert_eq!(list["background"], background, "{look}: the background");
-            assert_eq!(list["overdue"], overdue, "{look}: the colour of 期限切れ");
-            let first = list["firstTop"].as_f64().unwrap();
-            assert!(first <= 200.0, "{look}: the first item is at {first}px");
-            let visible = list["visible"].as_u64().unwrap();
-            assert!(
-                visible >= least,
-                "{look}: {visible} items are wholly in sight, not {least}"
-            );
-            // a link is wide and tall enough to be tapped
-            let link = list["link"].as_array().unwrap();
-            let (link_width, link_height) = (link[2].as_f64().unwrap(), link[3].as_f64().unwrap());
-            assert!(
-                link_width > 200.0 && link_height >= 24.0,
-                "{look}: a link is {link_width} by {link_height}px"
-            );
-            page.shot(&format!("list-{width}-{theme}")).await;
-        }
+/// At `width` by `height` in both themes, the list fits without spilling sideways, keeps at
+/// least `least` items wholly in sight under the header, and resolves the theme colours.
+async fn list_flows_at(page: &Page, server: &Server, width: u32, height: u32, least: u64) {
+    for theme in ["dark", "light"] {
+        let look = format!("{width}x{height} {theme}");
+        page.look(theme, width, height).await;
+        page.open(&server.url("/")).await;
+        let list = page
+            .until(&format!("{look}: the list"), LIST_JS, Value::Null)
+            .await;
+        assert_eq!(
+            list["documentWidth"], width,
+            "{look}: the page spills sideways"
+        );
+        let (background, overdue) = if theme == "dark" {
+            ("rgb(25, 25, 25)", "rgb(255, 107, 107)")
+        } else {
+            ("rgb(250, 246, 239)", "rgb(156, 43, 29)")
+        };
+        assert_eq!(list["background"], background, "{look}: the background");
+        assert_eq!(list["overdue"], overdue, "{look}: the colour of 期限切れ");
+        let first = list["firstTop"].as_f64().unwrap();
+        assert!(first <= 200.0, "{look}: the first item is at {first}px");
+        let visible = list["visible"].as_u64().unwrap();
+        assert!(
+            visible >= least,
+            "{look}: {visible} items are wholly in sight, not {least}"
+        );
+        // a link is wide and tall enough to be tapped
+        let link = list["link"].as_array().unwrap();
+        let (link_width, link_height) = (link[2].as_f64().unwrap(), link[3].as_f64().unwrap());
+        assert!(
+            link_width > 200.0 && link_height >= 24.0,
+            "{look}: a link is {link_width} by {link_height}px"
+        );
+        page.shot(&format!("list-{width}-{theme}")).await;
     }
+}
+
+async fn list_flows_375x812(page: Arc<Page>, server: Arc<Server>) {
+    list_flows_at(&page, &server, 375, 812, 7).await;
+}
+
+async fn list_flows_320x640(page: Arc<Page>, server: Arc<Server>) {
+    list_flows_at(&page, &server, 320, 640, 4).await;
+}
+
+async fn list_flows_1280x720(page: Arc<Page>, server: Arc<Server>) {
+    list_flows_at(&page, &server, 1280, 720, 6).await;
 }
 
 async fn keyboard_adds_an_item(page: Arc<Page>, server: Arc<Server>) {
@@ -286,70 +325,85 @@ fn said(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 #[tokio::main]
-async fn main() -> std::process::ExitCode {
+async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let chosen = chosen(&args);
-    let tests: Vec<&Test> = TESTS.iter().filter(|test| chosen(test.0)).collect();
+    let tests: Vec<&Test> = TESTS.iter().filter(|test| chosen(test.title)).collect();
     if args.iter().any(|arg| arg == "--list") {
-        for (title, _) in &tests {
-            println!("{title}: test");
+        for test in &tests {
+            println!("{}: test", test.title);
         }
-        return std::process::ExitCode::SUCCESS;
+        return ExitCode::SUCCESS;
     }
     println!("\nrunning {} tests", tests.len());
     if tests.is_empty() {
-        return std::process::ExitCode::SUCCESS;
+        return ExitCode::SUCCESS;
     }
     let began = Instant::now();
-    let page = Arc::new(Page::start(&[PAGE_JS]).await);
-    let mut failed = Vec::new();
-    let mut ready: Option<Arc<Server>> = None;
-    for (title, test) in &tests {
-        let server = if let Some(server) = &ready {
-            server.clone()
+    let needs_shared = tests.iter().any(|test| !test.mutates);
+    let (browser, shared_server) = tokio::join!(Browser::start(), async {
+        if needs_shared {
+            Some(Arc::new(Server::start().await))
         } else {
-            // a server that cannot be set up fails the test it was for
-            let held = page.clone();
-            match tokio::spawn(async move { Arc::new(seeded(&held).await) }).await {
-                Ok(server) => {
-                    ready = Some(server.clone());
+            None
+        }
+    });
+    let browser = Arc::new(browser);
+    if let Some(server) = &shared_server {
+        let seeder = browser.new_page(&[]).await;
+        seed(&seeder, server).await;
+        seeder.close().await;
+    }
+    let limit = Arc::new(Semaphore::new(CONCURRENCY));
+
+    let mut handles = Vec::with_capacity(tests.len());
+    for &test in &tests {
+        let shared_server = shared_server.clone();
+        let browser = Arc::clone(&browser);
+        let limit = Arc::clone(&limit);
+        handles.push(tokio::spawn(async move {
+            let _permit = limit.acquire_owned().await.unwrap();
+            let page = Arc::new(browser.new_page(&[PAGE_JS]).await);
+            let started = Instant::now();
+            let page_for_run = Arc::clone(&page);
+            let ran = tokio::spawn(async move {
+                let server = if test.mutates {
+                    let server = Arc::new(Server::start().await);
+                    seed(&page_for_run, &server).await;
                     server
-                }
-                Err(error) => {
-                    println!(
-                        "test {title} ... FAILED (its server: {})",
-                        said(&*error.into_panic())
-                    );
-                    failed.push(*title);
-                    continue;
-                }
-            }
-        };
-        // each test begins on a page of no state, in a window of 1280 by 720 in the light
-        page.open(&server.url("/healthz")).await;
-        page.js("localStorage.clear(); sessionStorage.clear();", Value::Null)
+                } else {
+                    let server = shared_server.unwrap();
+                    page_for_run.open(&server.url("/healthz")).await;
+                    server
+                };
+                page_for_run.look("light", 1280, 720).await;
+                (test.run)(page_for_run, server).await;
+            })
             .await;
-        page.look("light", 1280, 720).await;
-        let began = Instant::now();
-        let ran = tokio::spawn(test(page.clone(), server)).await;
-        let took = began.elapsed().as_secs_f64();
+            let took = started.elapsed().as_secs_f64();
+            page.close().await;
+            (test.title, ran, took)
+        }));
+    }
+
+    let mut failed = Vec::new();
+    for handle in handles {
+        let (title, ran, took) = handle.await.unwrap();
         match ran {
             Ok(()) => println!("test {title} ... ok ({took:.2}s)"),
             Err(error) => {
                 println!("test {title} ... FAILED: {}", said(&*error.into_panic()));
-                failed.push(*title);
-                ready = None;
+                failed.push(title);
             }
         }
     }
-    drop(ready);
-    let page = Arc::try_unwrap(page).ok().unwrap();
-    page.close().await;
+    drop(shared_server);
+    Arc::try_unwrap(browser).ok().unwrap().close().await;
     let seconds = began.elapsed().as_secs_f64();
     let count = tests.len();
     if failed.is_empty() {
         println!("\ntest result: ok. {count} passed; 0 failed; finished in {seconds:.2}s\n");
-        std::process::ExitCode::SUCCESS
+        ExitCode::SUCCESS
     } else {
         println!("\nfailures:");
         for title in &failed {
@@ -360,6 +414,6 @@ async fn main() -> std::process::ExitCode {
             count - failed.len(),
             failed.len()
         );
-        std::process::ExitCode::from(101)
+        ExitCode::from(101)
     }
 }

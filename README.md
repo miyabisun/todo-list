@@ -179,12 +179,14 @@ bash tests/smoke-image.sh todo-list:test
 ```
 
 The smoke test needs `curl` and `jq` and exercises the image with an empty volume.
-`npm test` covers the page in jsdom. What only a browser engine shows (layout, resolved colors,
-keyboard focus) is covered by `tests/page.rs`, which `cargo test` runs: it starts the binary on a
-free port with a temporary data directory, seeds fictional items and drives one
-chrome-headless-shell through chromedriver, one test after another. On the first run
-`bin/browser` downloads both, of the Chrome for Testing version it pins, into
-`~/.cache/chrome-for-testing/`. Set `SHOTS=<directory>` to keep pictures of the list.
+`npm test` covers the page in happy-dom. What only a browser engine shows (layout, resolved
+colors, keyboard focus) is covered by `tests/page.rs`, which `cargo test` runs: it starts the
+binary on a free port with a temporary data directory, seeds fictional items, and drives one
+`chrome-headless-shell` instance directly over the Chrome DevTools Protocol (CDP) WebSocket
+across up to four parallel `BrowserContext`s. Set `CHROME_CDP_URL=ws://...` to reuse an already
+running browser during local iteration. On the first run `bin/browser` downloads the pinned
+Chrome for Testing build into `~/.cache/chrome-for-testing/`. Set `SHOTS=<directory>` to keep
+pictures of the list.
 
 A `vMAJOR.MINOR.PATCH` tag that matches `Cargo.toml` starts the release workflow:
 

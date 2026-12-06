@@ -267,7 +267,7 @@ Kinariの明示指定とOS委任は同じSass mixinから出力する。
 実装はSassの字下げ構文を使い、normalize.cssを先に読み込む。
 変数の接頭辞は色が `--c-*`、余白が `--sp-1..5`、文字が `--fs-xs..xl`、角丸が `--radius-*` とする。
 `designmd lint` は形式を検査する。UIへの適用のうち配置・実際の色・フォーカスは、
-`cargo test` が流す `tests/page.rs` が実binaryと一時データでChromiumを使って測る。
+`cargo test` が流す `tests/page.rs` が実binaryと一時データで `chrome-headless-shell`（CDP WebSocket直結）を使って測る。
 
 - 375×812・320×640・1280×720の明暗を測る。ページの横はみ出しは0pxとする。
   背景はSumiがrgb(25,25,25)、Kinariがrgb(250,246,239)で、期限切れはdanger色になる。
@@ -275,7 +275,7 @@ Kinariの明示指定とOS委任は同じSass mixinから出力する。
   header下の全体が見える行は、812px高で7行以上、720px高で6行以上、640px高で4行以上とする。
 - キーボードで入力欄から追加ボタンへ移動でき、フォーカスリングが見える。Enterで追加できる。
 
-操作の流れと状態の出し分けは、`npm --prefix client test` がjsdomで、偽のAPIの応答を使って確かめる。
+操作の流れと状態の出し分けは、`npm --prefix client test` がhappy-domで、偽のAPIの応答を使って確かめる。
 
 - リンク・期日付きで追加すると、新しいタブで開くリンクになる。完了にすると保存を要求し、
   再読み込み後は完了済みへ移り、チェックを外すと未完了へ戻る。

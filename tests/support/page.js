@@ -1,6 +1,6 @@
 // What the page tests (tests/page.rs) find on the page and measure there, as `todo.…` in the
 // scripts they run. Every document of the page runs this first. Things are found by their role
-// and their name, as a reader of the screen is told them, as the jsdom tests
+// and their name, as a reader of the screen is told them, as the happy-dom tests
 // (client/src/**/*.test.ts) find them. The roles and the names are worked out here as the
 // browser does for what this page has.
 window.todo = (() => {

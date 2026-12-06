@@ -23,12 +23,14 @@ uuid = { version = "1.16.0", features = ["v4"] }
 
 [dev-dependencies]
 base64 = "0.23.1"
+futures-util = { version = "0.3.33", default-features = false, features = ["sink", "std"] }
 tempfile = "3.19.1"
-tokio = { version = "1.53.1", features = ["time"] }
+tokio = { version = "1.53.1", features = ["sync", "time"] }
+tokio-tungstenite = "0.30.0"
 tower = { version = "0.5.3", features = ["util"] }
 
-# The page in a real browser: its own runner runs the tests one after another. The path is
-# named so that the image build, which leaves tests/ out, can stand a file in for it.
+# The page in a real browser: its own runner shares one browser across parallel contexts. The
+# path is named so that the image build, which leaves tests/ out, can stand a file in for it.
 [[test]]
 name = "page"
 path = "tests/page.rs"
