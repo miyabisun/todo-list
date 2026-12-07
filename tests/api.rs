@@ -170,21 +170,37 @@ async fn hand_written_files_are_listed_and_keep_unknown_fields() {
 #[tokio::test]
 async fn snapshot_returns_every_markdown_file_verbatim() {
     let (dir, app) = server();
+    std::fs::write(
+        dir.path().join("todos/legacy_item.md"),
+        "---\ntitle: legacy\ncreated_at: 2026-01-01T00:00:00Z\nupdated_at: 2026-01-01T00:00:00Z\n---\n",
+    )
+    .expect("write legacy file");
     let (_, created) = send(
         &app,
         "POST",
         "/api/todos",
-        Some(json!({"title":"a","done":true})),
+        Some(json!({"title":"a","external_key":"hb:snap:1","done":true})),
     )
     .await;
     let name = format!("{}.md", created["id"].as_str().unwrap());
     let (status, snapshot) = send(&app, "GET", "/api/snapshot", None).await;
     assert_eq!(status, StatusCode::OK);
     let files = snapshot["files"].as_object().unwrap();
-    assert_eq!(files.len(), 1);
+    assert_eq!(files.len(), 2);
     assert_eq!(
         files[&name],
         std::fs::read_to_string(dir.path().join("todos").join(&name)).unwrap()
+    );
+    assert!(
+        files[&name]
+            .as_str()
+            .expect("snapshot text")
+            .contains("external_key: hb:snap:1\n"),
+        "snapshot preserves external_key"
+    );
+    assert_eq!(
+        files["legacy_item.md"],
+        std::fs::read_to_string(dir.path().join("todos/legacy_item.md")).unwrap()
     );
 }
 
@@ -558,5 +574,448 @@ async fn notify_reports_discord_failures_without_leaking_token() {
             .unwrap_or_default()
             .contains("secret-token-xyz"),
         "transport error must not leak webhook token: {body}"
+    );
+}
+
+#[tokio::test]
+async fn http_external_key_upsert_and_completion_protection() {
+    let (dir, app) = server();
+    let payload = json!({
+        "title": "Moneytree を同期する",
+        "source": "home-butler",
+        "external_key": "  home-butler:moneytree-sync  ",
+        "body": "初回メモ"
+    });
+    let (status, created) = send(&app, "POST", "/api/todos", Some(payload)).await;
+    assert_eq!(status, StatusCode::CREATED, "new item returns 201");
+    let id = created["id"].as_str().expect("id string").to_owned();
+    assert_eq!(created["external_key"], "home-butler:moneytree-sync");
+    let initial_updated_at = created["updated_at"].clone();
+
+    // Resending identical values returns 200 OK without duplicating files or bumping updated_at.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let same = json!({
+        "title": "Moneytree を同期する",
+        "source": "home-butler",
+        "external_key": "home-butler:moneytree-sync",
+        "body": "初回メモ"
+    });
+    let (status, noop) = send(&app, "POST", "/api/todos", Some(same)).await;
+    assert_eq!(status, StatusCode::OK, "existing upsert returns 200");
+    assert_eq!(noop["id"], id, "upsert reuses existing id");
+    assert_eq!(noop["updated_at"], initial_updated_at);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("todos")).unwrap().count(),
+        1,
+        "upsert must not create duplicate files"
+    );
+
+    // Updating fields via POST bumps updated_at and preserves id.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (status, updated) = send(
+        &app,
+        "POST",
+        "/api/todos",
+        Some(json!({"title":"Moneytree を同期する（再送）","external_key":"home-butler:moneytree-sync","done":true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update upsert returns 200");
+    assert_eq!(updated["id"], id, "id stays the same");
+    assert!(updated["done_at"].is_string(), "done: true completes item");
+    assert_ne!(updated["updated_at"], initial_updated_at);
+    let done_at = updated["done_at"].clone();
+
+    // Omitting done on a completed item preserves completion even when title changes.
+    let (status, protected) = send(
+        &app,
+        "POST",
+        "/api/todos",
+        Some(json!({"title":"Moneytree を同期する（文言更新）","external_key":"home-butler:moneytree-sync"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "protected upsert returns 200");
+    assert_eq!(protected["title"], "Moneytree を同期する（文言更新）");
+    assert_eq!(protected["done_at"], done_at, "omitting done keeps done_at");
+
+    // Explicit done: false reopens a completed item.
+    let (status, reopened) = send(
+        &app,
+        "POST",
+        "/api/todos",
+        Some(json!({"title":"Moneytree を同期する（再発）","external_key":"home-butler:moneytree-sync","done":false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reopen upsert returns 200");
+    assert!(reopened["done_at"].is_null(), "done: false reopens item");
+}
+
+#[tokio::test]
+async fn http_external_key_patch_uniqueness_and_validation() {
+    let (_dir, app) = server();
+    let (_, first) = send(
+        &app,
+        "POST",
+        "/api/todos",
+        Some(json!({
+            "title": "最初のタスク",
+            "external_key": "home-butler:moneytree-sync"
+        })),
+    )
+    .await;
+    let id = first["id"].as_str().expect("first id").to_owned();
+
+    // PATCH uniqueness: assigning an existing external_key to another item returns 409 duplicate.
+    let (status, other) = send(
+        &app,
+        "POST",
+        "/api/todos",
+        Some(json!({"title": "別のタスク"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "second item created");
+    let other_id = other["id"].as_str().expect("other id").to_owned();
+    let (status, err) = send(
+        &app,
+        "PATCH",
+        &format!("/api/todos/{other_id}"),
+        Some(json!({"external_key": "home-butler:moneytree-sync"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "duplicate key returns 409");
+    assert_eq!(err["code"], "duplicate", "error code must be duplicate");
+
+    // Clearing external_key on the first item frees it for the second item.
+    let (status, cleared) = send(
+        &app,
+        "PATCH",
+        &format!("/api/todos/{id}"),
+        Some(json!({"external_key": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "null clears external_key");
+    assert!(
+        cleared.get("external_key").is_none(),
+        "cleared external_key is omitted"
+    );
+    let (status, claimed) = send(
+        &app,
+        "PATCH",
+        &format!("/api/todos/{other_id}"),
+        Some(json!({"external_key": "home-butler:moneytree-sync"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "freed key can be claimed");
+    assert_eq!(claimed["external_key"], "home-butler:moneytree-sync");
+
+    // Re-sending the same external_key on the same item is a no-op, not a conflict.
+    let claimed_updated = claimed["updated_at"].clone();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (status, same_key) = send(
+        &app,
+        "PATCH",
+        &format!("/api/todos/{other_id}"),
+        Some(json!({"external_key": "home-butler:moneytree-sync"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same external_key on self succeeds");
+    assert_eq!(
+        same_key["updated_at"], claimed_updated,
+        "no-op PATCH must not bump updated_at"
+    );
+
+    // Invalid external_key values return 400 invalid.
+    let too_long = "k".repeat(201);
+    for bad in ["", "   ", "a\nb", "a\rb", "a\tb", too_long.as_str()] {
+        let (status, err) = send(
+            &app,
+            "POST",
+            "/api/todos",
+            Some(json!({"title": "bad", "external_key": bad})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "POST bad key {bad:?}");
+        assert_eq!(err["code"], "invalid", "POST bad key code {bad:?}");
+
+        let (status, err) = send(
+            &app,
+            "PATCH",
+            &format!("/api/todos/{id}"),
+            Some(json!({"external_key": bad})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "PATCH bad key {bad:?}");
+        assert_eq!(err["code"], "invalid", "PATCH bad key code {bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn http_list_filters_by_done_source_external_key_and_q() {
+    let (_dir, app) = server();
+
+    // Empty directory handles all filters cleanly.
+    let (status, empty) = send(
+        &app,
+        "GET",
+        "/api/todos?done=false&source=home-butler&external_key=k1&q=sync",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "empty dir filter succeeds");
+    assert_eq!(empty, json!([]), "empty dir returns empty array");
+
+    let (_, a) = send(
+        &app,
+        "POST",
+        "/api/todos",
+        Some(json!({
+            "title": "Moneytree Sync",
+            "source": "home-butler",
+            "external_key": "hb:sync:1",
+            "body": "Check口座残高"
+        })),
+    )
+    .await;
+    let (_, b) = send(
+        &app,
+        "POST",
+        "/api/todos",
+        Some(json!({
+            "title": "郵便物を確認",
+            "source": "home-butler",
+            "external_key": "hb:shoebox:2",
+            "done": true
+        })),
+    )
+    .await;
+    let (_, _c) = send(
+        &app,
+        "POST",
+        "/api/todos",
+        Some(json!({
+            "title": "牛乳を買う",
+            "source": "manual"
+        })),
+    )
+    .await;
+
+    let (_, by_source) = send(&app, "GET", "/api/todos?source=home-butler", None).await;
+    assert_eq!(
+        by_source.as_array().expect("array").len(),
+        2,
+        "source exact match returns both home-butler items"
+    );
+
+    let (_, by_key) = send(&app, "GET", "/api/todos?external_key=hb:shoebox:2", None).await;
+    assert_eq!(
+        by_key.as_array().expect("array").len(),
+        1,
+        "external_key exact match returns 1 item"
+    );
+    assert_eq!(by_key[0]["id"], b["id"]);
+
+    let (_, by_q_body) = send(&app, "GET", "/api/todos?q=check", None).await;
+    assert_eq!(
+        by_q_body.as_array().expect("array").len(),
+        1,
+        "q matches body case-insensitively"
+    );
+    assert_eq!(by_q_body[0]["id"], a["id"]);
+
+    let (_, by_q_key) = send(&app, "GET", "/api/todos?q=SHOEBOX", None).await;
+    assert_eq!(
+        by_q_key.as_array().expect("array").len(),
+        1,
+        "q matches external_key case-insensitively"
+    );
+    assert_eq!(by_q_key[0]["id"], b["id"]);
+
+    let (_, combined) = send(
+        &app,
+        "GET",
+        "/api/todos?done=false&source=home-butler&q=moneytree",
+        None,
+    )
+    .await;
+    assert_eq!(
+        combined.as_array().expect("array").len(),
+        1,
+        "AND combination returns matching open item"
+    );
+    assert_eq!(combined[0]["id"], a["id"]);
+
+    let (_, combined_none) = send(
+        &app,
+        "GET",
+        "/api/todos?done=true&source=home-butler&q=moneytree",
+        None,
+    )
+    .await;
+    assert_eq!(
+        combined_none,
+        json!([]),
+        "AND combination excludes non-matching done state"
+    );
+}
+
+#[tokio::test]
+async fn mcp_external_key_upsert_and_reopen() {
+    let (dir, app) = server();
+    let session = session(&app).await;
+
+    let first = call(
+        &app,
+        &session,
+        "todo_add",
+        json!({
+            "title": "口座残高を確認",
+            "source": "home-butler",
+            "external_key": "hb:cashflow:1",
+            "body": "引き落とし予定あり"
+        }),
+    )
+    .await["structuredContent"]
+        .clone();
+    let id = first["id"].as_str().expect("id string").to_owned();
+    assert_eq!(first["external_key"], "hb:cashflow:1");
+
+    // Complete then upsert without done -> stays done.
+    let completed =
+        call(&app, &session, "todo_complete", json!({"id": id})).await["structuredContent"].clone();
+    let done_at = completed["done_at"].clone();
+    let upserted = call(
+        &app,
+        &session,
+        "todo_add",
+        json!({
+            "title": "口座残高を確認（更新）",
+            "source": "home-butler",
+            "external_key": "hb:cashflow:1"
+        }),
+    )
+    .await["structuredContent"]
+        .clone();
+    assert_eq!(upserted["id"], id, "MCP upsert keeps same id");
+    assert_eq!(
+        upserted["done_at"], done_at,
+        "MCP upsert preserves done_at when done omitted"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("todos"))
+            .expect("read dir")
+            .count(),
+        1,
+        "MCP upsert does not duplicate files"
+    );
+
+    // Reopen via todo_add with done: false.
+    let reopened = call(
+        &app,
+        &session,
+        "todo_add",
+        json!({
+            "title": "口座残高を確認（再発）",
+            "source": "home-butler",
+            "external_key": "hb:cashflow:1",
+            "done": false
+        }),
+    )
+    .await["structuredContent"]
+        .clone();
+    assert!(reopened["done_at"].is_null(), "done: false reopens via MCP");
+}
+
+#[tokio::test]
+async fn mcp_external_key_uniqueness_clearing_and_list_filters() {
+    let (_dir, app) = server();
+    let session = session(&app).await;
+
+    let first = call(
+        &app,
+        &session,
+        "todo_add",
+        json!({
+            "title": "口座残高を確認",
+            "source": "home-butler",
+            "external_key": "hb:cashflow:1"
+        }),
+    )
+    .await["structuredContent"]
+        .clone();
+    let id = first["id"].as_str().expect("id string").to_owned();
+
+    // Add second item and test duplicate rejection on todo_update.
+    let second = call(
+        &app,
+        &session,
+        "todo_add",
+        json!({"title": "別のタスク", "source": "manual"}),
+    )
+    .await["structuredContent"]
+        .clone();
+    let second_id = second["id"].as_str().expect("second id").to_owned();
+    let dup = call(
+        &app,
+        &session,
+        "todo_update",
+        json!({"id": second_id, "external_key": "hb:cashflow:1"}),
+    )
+    .await;
+    assert_eq!(dup["isError"], true, "duplicate returns tool error");
+    assert_eq!(dup["structuredContent"]["code"], "duplicate");
+
+    // Invalid external_key via MCP returns invalid tool error.
+    let invalid_add = call(
+        &app,
+        &session,
+        "todo_add",
+        json!({"title": "bad", "external_key": "bad\nkey"}),
+    )
+    .await;
+    assert_eq!(invalid_add["isError"], true, "invalid key returns error");
+    assert_eq!(invalid_add["structuredContent"]["code"], "invalid");
+
+    // Clearing external_key via MCP todo_update with null works.
+    let cleared = call(
+        &app,
+        &session,
+        "todo_update",
+        json!({"id": id, "external_key": null}),
+    )
+    .await["structuredContent"]
+        .clone();
+    assert!(
+        cleared.get("external_key").is_none(),
+        "null clears external_key via MCP"
+    );
+    let restored = call(
+        &app,
+        &session,
+        "todo_update",
+        json!({"id": id, "external_key": "hb:cashflow:1"}),
+    )
+    .await["structuredContent"]
+        .clone();
+    assert_eq!(restored["external_key"], "hb:cashflow:1");
+
+    // todo_list includes external_key and updated_at and supports filters.
+    let listed = call(
+        &app,
+        &session,
+        "todo_list",
+        json!({
+            "done": false,
+            "source": "home-butler",
+            "external_key": "hb:cashflow:1",
+            "q": "CASHFLOW"
+        }),
+    )
+    .await["structuredContent"]
+        .clone();
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["todos"][0]["id"], id);
+    assert_eq!(listed["todos"][0]["external_key"], "hb:cashflow:1");
+    assert!(
+        listed["todos"][0]["updated_at"].is_string(),
+        "todo_list entry includes updated_at"
     );
 }

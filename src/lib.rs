@@ -14,8 +14,8 @@ use axum::{
 use notify::{Notifier, NotifyOutcome};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
-use store::Store;
-use todo::Todo;
+use store::{Store, UpsertOutcome};
+use todo::{ListFilter, Todo};
 use tower_http::trace::TraceLayer;
 
 static UI: include_dir::Dir<'_> = include_dir::include_dir!("$CARGO_MANIFEST_DIR/client/dist");
@@ -24,6 +24,7 @@ static UI: include_dir::Dir<'_> = include_dir::include_dir!("$CARGO_MANIFEST_DIR
 pub enum Error {
     NotFound(String),
     Invalid(String),
+    Duplicate(String),
     Io(String),
     Notify(String),
 }
@@ -31,7 +32,11 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotFound(m) | Self::Invalid(m) | Self::Io(m) | Self::Notify(m) => f.write_str(m),
+            Self::NotFound(m)
+            | Self::Invalid(m)
+            | Self::Duplicate(m)
+            | Self::Io(m)
+            | Self::Notify(m) => f.write_str(m),
         }
     }
 }
@@ -50,6 +55,7 @@ impl Error {
         match self {
             Self::NotFound(_) => "not_found",
             Self::Invalid(_) => "invalid",
+            Self::Duplicate(_) => "duplicate",
             Self::Io(_) => "io",
             Self::Notify(_) => "notify_failed",
         }
@@ -61,6 +67,7 @@ impl IntoResponse for Error {
         let status = match self {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
+            Self::Duplicate(_) => StatusCode::CONFLICT,
             Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Notify(_) => StatusCode::BAD_GATEWAY,
         };
@@ -122,14 +129,20 @@ async fn list(
     State(s): Shared,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<Todo>>, Error> {
-    Ok(Json(
-        s.store
-            .list(done_filter(q.get("done").map(String::as_str))?)?,
-    ))
+    let filter = ListFilter {
+        done: done_filter(q.get("done").map(String::as_str))?,
+        source: q.get("source").cloned(),
+        external_key: q.get("external_key").cloned(),
+        q: q.get("q").cloned(),
+    };
+    Ok(Json(s.store.list(&filter)?))
 }
 
 async fn create(State(s): Shared, Json(v): Json<Value>) -> Result<(StatusCode, Json<Todo>), Error> {
-    Ok((StatusCode::CREATED, Json(s.store.create(&v)?)))
+    match s.store.create(&v)? {
+        UpsertOutcome::Created(todo) => Ok((StatusCode::CREATED, Json(todo))),
+        UpsertOutcome::Updated(todo) => Ok((StatusCode::OK, Json(todo))),
+    }
 }
 
 async fn fetch(State(s): Shared, Path(id): Path<String>) -> Result<Json<Todo>, Error> {
@@ -154,7 +167,10 @@ async fn snapshot(State(s): Shared) -> Result<Json<Value>, Error> {
 }
 
 async fn notify_discord(State(s): Shared) -> Result<Json<NotifyOutcome>, Error> {
-    let open = s.store.list(Some(false))?;
+    let open = s.store.list(&ListFilter {
+        done: Some(false),
+        ..Default::default()
+    })?;
     Ok(Json(s.notifier.send_open_todos(&open).await?))
 }
 

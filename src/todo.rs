@@ -12,6 +12,8 @@ pub struct Meta {
     pub due: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_key: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -112,9 +114,84 @@ fn is_date(text: &str) -> bool {
     text.len() == 10 && time::Date::parse(text, format).is_ok()
 }
 
-/// Apply validated fields to a to-do. `now` stamps `updated_at` and completion.
-/// Nothing changes unless every field is valid.
-pub fn apply(todo: &mut Todo, fields: &Value, now: &str) -> Result<(), Error> {
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ListFilter {
+    pub done: Option<bool>,
+    pub source: Option<String>,
+    pub external_key: Option<String>,
+    pub q: Option<String>,
+}
+
+impl Todo {
+    #[must_use]
+    pub fn matches(&self, filter: &ListFilter) -> bool {
+        if let Some(done) = filter.done
+            && self.meta.done_at.is_some() != done
+        {
+            return false;
+        }
+        if let Some(source) = &filter.source
+            && self.meta.source.as_deref() != Some(source.as_str())
+        {
+            return false;
+        }
+        if let Some(key) = &filter.external_key
+            && self.meta.external_key.as_deref() != Some(key.as_str())
+        {
+            return false;
+        }
+        if let Some(query) = &filter.q {
+            let needle = query.to_lowercase();
+            if !needle.is_empty() {
+                let matched = self.meta.title.to_lowercase().contains(&needle)
+                    || self.body.to_lowercase().contains(&needle)
+                    || self
+                        .meta
+                        .source
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(&needle))
+                    || self
+                        .meta
+                        .external_key
+                        .as_deref()
+                        .is_some_and(|k| k.to_lowercase().contains(&needle));
+                if !matched {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Validate an optional deterministic idempotency key: `null` clears it;
+/// otherwise 1..=200 single-line characters after trimming, with no control characters.
+pub fn parse_external_key(value: &Value) -> Result<Option<String>, Error> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(raw) => {
+            if raw.chars().any(char::is_control) {
+                return Err(Error::Invalid(
+                    "external_key must be a single line without control characters".into(),
+                ));
+            }
+            let trimmed = raw.trim();
+            if !(1..=200).contains(&trimmed.chars().count()) {
+                return Err(Error::Invalid(
+                    "external_key must be 1..=200 nonblank characters".into(),
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        _ => Err(Error::Invalid(
+            "external_key must be a string or null".into(),
+        )),
+    }
+}
+
+/// Apply validated fields to a to-do. `now` stamps `updated_at` (only when something changed)
+/// and completion. Nothing changes unless every field is valid.
+pub fn apply(todo: &mut Todo, fields: &Value, now: &str) -> Result<bool, Error> {
     let fields = fields
         .as_object()
         .ok_or_else(|| Error::Invalid("fields must be a JSON object".into()))?;
@@ -128,6 +205,7 @@ pub fn apply(todo: &mut Todo, fields: &Value, now: &str) -> Result<(), Error> {
                     _ => Some(one_line(key, value)?),
                 };
             }
+            "external_key" => next.meta.external_key = parse_external_key(value)?,
             "url" => next.meta.url = optional(key, value, is_web_url, "an http(s) URL")?,
             "due" => next.meta.due = optional(key, value, is_date, "a YYYY-MM-DD date")?,
             "body" => {
@@ -148,9 +226,12 @@ pub fn apply(todo: &mut Todo, fields: &Value, now: &str) -> Result<(), Error> {
             }
         }
     }
+    if next == *todo {
+        return Ok(false);
+    }
     next.meta.updated_at = now.into();
     *todo = next;
-    Ok(())
+    Ok(true)
 }
 
 /// Open items first by due date (undated last) then age; done items newest first.
@@ -186,6 +267,7 @@ mod tests {
                 url: None,
                 due: None,
                 source: None,
+                external_key: None,
                 created_at: "2026-01-01T00:00:00Z".into(),
                 updated_at: "2026-01-01T00:00:00Z".into(),
                 done_at: None,
@@ -368,5 +450,155 @@ mod tests {
                 "done-old"
             ]
         );
+    }
+
+    #[test]
+    fn external_key_round_trips_and_omits_when_none() {
+        let legacy = "---\ntitle: legacy\ncreated_at: c\nupdated_at: u\n---\n";
+        let todo = parse_document("a", legacy).unwrap();
+        assert_eq!(todo.meta.external_key, None);
+        let rendered = render_document(&todo).unwrap();
+        assert!(
+            !rendered.contains("external_key"),
+            "None external_key must be omitted from YAML: {rendered}"
+        );
+
+        let with_key = "---\ntitle: keyed\nexternal_key: home-butler:mail:42\ncreated_at: c\nupdated_at: u\n---\n";
+        let todo = parse_document("b", with_key).unwrap();
+        assert_eq!(
+            todo.meta.external_key.as_deref(),
+            Some("home-butler:mail:42")
+        );
+        let again = parse_document("b", &render_document(&todo).unwrap()).unwrap();
+        assert_eq!(again, todo);
+    }
+
+    #[test]
+    fn external_key_validation_and_clearing() {
+        let mut todo = applied(&json!({"external_key": "  home-butler:sync  "})).unwrap();
+        assert_eq!(todo.meta.external_key.as_deref(), Some("home-butler:sync"));
+
+        let max_len = "あ".repeat(200);
+        apply(&mut todo, &json!({"external_key": max_len}), "t2").unwrap();
+        assert_eq!(todo.meta.external_key.as_deref(), Some(max_len.as_str()));
+
+        apply(&mut todo, &json!({"external_key": null}), "t3").unwrap();
+        assert_eq!(todo.meta.external_key, None);
+
+        let too_long = "a".repeat(201);
+        for bad in [
+            json!({"external_key": ""}),
+            json!({"external_key": "   "}),
+            json!({"external_key": "line1\nline2"}),
+            json!({"external_key": "line1\rline2"}),
+            json!({"external_key": "trailing\n"}),
+            json!({"external_key": "has\ttab"}),
+            json!({"external_key": "has\0nul"}),
+            json!({"external_key": too_long}),
+            json!({"external_key": 123}),
+            json!({"external_key": true}),
+        ] {
+            let before = todo.clone();
+            assert!(apply(&mut todo, &bad, "now").is_err(), "{bad}");
+            assert_eq!(todo, before, "{bad}");
+        }
+    }
+
+    #[test]
+    fn apply_preserves_updated_at_when_values_do_not_change() {
+        let mut todo = applied(&json!({
+            "title": "sync",
+            "external_key": "k1",
+            "done": true
+        }))
+        .unwrap();
+        let first_updated = todo.meta.updated_at.clone();
+        let first_done = todo.meta.done_at.clone();
+
+        let changed = apply(
+            &mut todo,
+            &json!({"title": "sync", "external_key": "k1"}),
+            "2026-09-09T00:00:00Z",
+        )
+        .unwrap();
+        assert!(!changed, "identical fields should report no change");
+        assert_eq!(todo.meta.updated_at, first_updated);
+        assert_eq!(todo.meta.done_at, first_done);
+
+        let changed = apply(&mut todo, &json!({"done": true}), "2026-09-09T00:00:00Z").unwrap();
+        assert!(!changed, "re-completing done item should report no change");
+        assert_eq!(todo.meta.updated_at, first_updated);
+
+        let changed = apply(
+            &mut todo,
+            &json!({"title": "sync v2"}),
+            "2026-09-10T00:00:00Z",
+        )
+        .unwrap();
+        assert!(changed, "title change should report changed");
+        assert_eq!(todo.meta.updated_at, "2026-09-10T00:00:00Z");
+        assert_eq!(
+            todo.meta.done_at, first_done,
+            "omitting done must preserve completion"
+        );
+    }
+
+    #[test]
+    fn list_filter_matches_and_combines_conditions() {
+        let mut t1 = blank("1");
+        t1.meta.title = "Moneytree Sync".into();
+        t1.meta.source = Some("home-butler".into());
+        t1.meta.external_key = Some("home-butler:moneytree-sync".into());
+        t1.body = "Check bank balance".into();
+
+        let mut t2 = blank("2");
+        t2.meta.title = "Pay rent".into();
+        t2.meta.source = Some("manual".into());
+        t2.meta.done_at = Some("2026-02-01T00:00:00Z".into());
+
+        assert!(t1.matches(&ListFilter::default()));
+        assert!(t2.matches(&ListFilter::default()));
+
+        assert!(t1.matches(&ListFilter {
+            source: Some("home-butler".into()),
+            ..Default::default()
+        }));
+        assert!(!t1.matches(&ListFilter {
+            source: Some("home".into()),
+            ..Default::default()
+        }));
+        assert!(t1.matches(&ListFilter {
+            external_key: Some("home-butler:moneytree-sync".into()),
+            ..Default::default()
+        }));
+        assert!(!t2.matches(&ListFilter {
+            external_key: Some("home-butler:moneytree-sync".into()),
+            ..Default::default()
+        }));
+
+        for query in ["MONEYTREE", "BANK", "BUTLER", "sync"] {
+            assert!(
+                t1.matches(&ListFilter {
+                    q: Some(query.into()),
+                    ..Default::default()
+                }),
+                "q={query} should match t1"
+            );
+        }
+        assert!(!t1.matches(&ListFilter {
+            q: Some("rent".into()),
+            ..Default::default()
+        }));
+        assert!(!t1.matches(&ListFilter {
+            done: Some(true),
+            source: Some("home-butler".into()),
+            ..Default::default()
+        }));
+        assert!(t1.matches(&ListFilter {
+            done: Some(false),
+            source: Some("home-butler".into()),
+            external_key: Some("home-butler:moneytree-sync".into()),
+            q: Some("balance".into()),
+        }));
     }
 }

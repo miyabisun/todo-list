@@ -22,7 +22,7 @@ def load():
 
 
 FILES = {
-    'a1b2.md': '---\ntitle: 架空の手続き\n---\nメモ\n',
+    'a1b2.md': '---\ntitle: 架空の手続き\nexternal_key: home-butler:mail:42\n---\nメモ\n',
     'hand_made.md': '---\ntitle: other\n---\n',
 }
 R2 = {'R2_ENDPOINT': 'https://account.example', 'R2_BUCKET': 'bucket',

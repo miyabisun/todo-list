@@ -68,6 +68,7 @@ Optional short plain-text memo.
 | `url` | Optional `http://` or `https://` link the user taps to act. Other schemes are rejected. |
 | `due` | Optional due date, `YYYY-MM-DD`. |
 | `source` | Optional name of the app or agent that registered it. |
+| `external_key` | Optional deterministic key (1–200 single-line characters) for idempotent upsert. Unique across files and omitted when unset. |
 | `done_at` | `null` while open; the completion time once done. Completing again keeps the first time. |
 | body | The memo after the closing `---`. The UI shows it as plain text. |
 
@@ -80,17 +81,17 @@ Each write replaces one file atomically. Run only one server per directory.
 
 | Request | Result |
 | --- | --- |
-| `GET /api/todos` | All to-dos: open ones by due date (undated last, then oldest first), then done ones (newest first). `?done=false` or `?done=true` filters. |
-| `POST /api/todos` | Create from `{title, url?, due?, source?, body?}`. Returns 201 with the saved item. |
+| `GET /api/todos` | All to-dos: open ones by due date (undated last, then oldest first), then done ones (newest first). Filter with `?done=false\|true`, `?source=` (exact), `?external_key=` (exact), and `?q=` (case-insensitive substring across `title`, `body`, `source`, `external_key`), combined with AND. |
+| `POST /api/todos` | Create or upsert from `{title, url?, due?, source?, external_key?, body?, done?}`. Returns 201 for a new item, or 200 when updating an existing item with the same `external_key` in place (preserving `updated_at` if nothing changed, and preserving completion unless `done: false` is explicitly sent). |
 | `GET /api/todos/{id}` | One to-do, including `body`. |
-| `PATCH /api/todos/{id}` | Change any of `title`, `url`, `due`, `source`, `body`, `done`. `null` clears `url`, `due` or `source`; `done: true` completes, `done: false` reopens. |
+| `PATCH /api/todos/{id}` | Change any of `title`, `url`, `due`, `source`, `external_key`, `body`, `done`. `null` clears `url`, `due`, `source` or `external_key`; `done: true` completes, `done: false` reopens. Assigning another item's `external_key` returns 409 `duplicate`. |
 | `DELETE /api/todos/{id}` | Remove the file. Returns 204. |
 | `GET /api/snapshot` | `{"files": {"<id>.md": "<file text>"}}`, read under the write lock for backups. |
 | `POST /api/notify` | Send open to-dos to `DISCORD_WEBHOOK_URL`. Returns `{"status": "sent" \| "empty" \| "unconfigured", "count": N}` (200), or 502 `notify_failed` if Discord fails. |
 | `GET /healthz`, `GET /api/health` | `ok` and `{"status":"ok"}`. |
 
 Requests with a body use `Content-Type: application/json`. Errors return
-`{"error": "...", "code": "invalid" | "not_found" | "io" | "notify_failed"}` with status 400, 404, 500 or 502.
+`{"error": "...", "code": "invalid" | "not_found" | "duplicate" | "io" | "notify_failed"}` with status 400, 404, 409, 500 or 502.
 Unknown or read-only fields (`id`, timestamps) are rejected, and nothing is written.
 
 ## MCP
@@ -103,9 +104,9 @@ claude mcp add --transport http todo-list http://127.0.0.1:3000/mcp
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `todo_list` | `done?` (default `false`), `limit?` (1–200, default 50), `offset?` | `{todos, total, next_offset}`; entries omit the memo. |
+| `todo_list` | `done?` (default `false`), `source?`, `external_key?`, `q?`, `limit?` (1–200, default 50), `offset?` | `{todos, total, next_offset}`; entries include `external_key` and `updated_at`, omit the memo. |
 | `todo_get` | `id` | The full to-do. |
-| `todo_add` | `title`, `url?`, `due?`, `source?`, `body?` | The saved to-do. |
+| `todo_add` | `title`, `url?`, `due?`, `source?`, `external_key?`, `body?`, `done?` | The saved to-do (upserts in place when `external_key` matches an existing item). |
 | `todo_update` | `id` plus fields as in `PATCH` | The saved to-do. |
 | `todo_complete` | `id` | The saved to-do with `done_at`. |
 

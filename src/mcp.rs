@@ -1,6 +1,10 @@
 //! MCP tools over the same store as the HTTP API. No caller authentication:
 //! the service relies on its LAN/Tailscale boundary like the browser UI.
-use crate::{Error, store::Store, todo::Todo};
+use crate::{
+    Error,
+    store::Store,
+    todo::{ListFilter, Todo},
+};
 use axum::Router;
 use rmcp::{
     ServerHandler,
@@ -35,6 +39,12 @@ pub struct List {
     /// true lists completed items (newest first); omitted or false lists open items.
     #[serde(default)]
     pub done: bool,
+    /// Exact source name filter.
+    pub source: Option<String>,
+    /// Exact `external_key` filter.
+    pub external_key: Option<String>,
+    /// Case-insensitive substring filter across title, body, source, and `external_key`.
+    pub q: Option<String>,
     /// 1..200, default 50.
     pub limit: Option<usize>,
     /// Default 0; follow `next_offset` until it is null.
@@ -55,9 +65,15 @@ pub struct Add {
     /// Optional short name of who registered it (e.g. app or agent name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Optional deterministic idempotency key (1-200 single-line chars) to upsert an existing item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_key: Option<String>,
     /// Optional plain-text memo (no Markdown syntax). Leave empty by default; only add 1-3 short lines when needed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// Optional completion state. On upsert of a completed item, omitting done preserves completion; false reopens it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done: Option<bool>,
 }
 
 fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
@@ -82,6 +98,10 @@ pub struct Update {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Option<String>")]
     pub source: Option<Value>,
+    /// Deterministic idempotency key (1-200 single-line chars); null clears it.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "Option<String>")]
+    pub external_key: Option<Value>,
     /// Replaces the whole memo. Plain text only (no Markdown syntax); leave empty or keep to 1-3 short lines.
     pub body: Option<String>,
     /// false reopens a completed item.
@@ -96,6 +116,7 @@ impl Update {
             ("url", self.url),
             ("due", self.due),
             ("source", self.source),
+            ("external_key", self.external_key),
             ("body", self.body.map(Value::from)),
             ("done", self.done.map(Value::from)),
         ] {
@@ -123,11 +144,17 @@ fn full(todo: &Todo) -> Value {
     serde_json::to_value(todo).expect("ToDo serializes")
 }
 
-/// List entries leave out the memo and timestamps other than completion.
+/// List entries leave out the memo and creation timestamp.
 fn brief(todo: &Todo) -> Value {
     json!({
-        "id": todo.id, "title": todo.meta.title, "url": todo.meta.url,
-        "due": todo.meta.due, "source": todo.meta.source, "done_at": todo.meta.done_at,
+        "id": todo.id,
+        "title": todo.meta.title,
+        "url": todo.meta.url,
+        "due": todo.meta.due,
+        "source": todo.meta.source,
+        "external_key": todo.meta.external_key,
+        "updated_at": todo.meta.updated_at,
+        "done_at": todo.meta.done_at,
     })
 }
 
@@ -147,7 +174,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "List ToDo summaries without memos. Open items sort by due date (undated last) then age; done:true lists completed items newest first. Returns {todos,total,next_offset}."
+        description = "List ToDo summaries without memos. Open items sort by due date (undated last) then age; done:true lists completed items newest first. Optional source, external_key, and q filters combine with done using AND. Returns {todos,total,next_offset}."
     )]
     fn todo_list(&self, Parameters(a): Parameters<List>) -> CallToolResult {
         answer((|| {
@@ -155,7 +182,13 @@ impl Tools {
             if !(1..=200).contains(&limit) {
                 return Err(Error::Invalid("limit must be 1..200".into()));
             }
-            let todos = self.store.list(Some(a.done))?;
+            let filter = ListFilter {
+                done: Some(a.done),
+                source: a.source,
+                external_key: a.external_key,
+                q: a.q,
+            };
+            let todos = self.store.list(&filter)?;
             let total = todos.len();
             let offset = a.offset.unwrap_or(0).min(total);
             let end = offset.saturating_add(limit).min(total);
@@ -173,15 +206,15 @@ impl Tools {
     }
 
     #[tool(
-        description = "Add a ToDo for the user. Only title is required (keep it short and readable; leave body empty unless 1-3 short plain-text lines are needed). The server assigns the id; returns the saved item."
+        description = "Add or upsert a ToDo for the user. Only title is required (keep it short and readable; leave body empty unless 1-3 short plain-text lines are needed). When external_key matches an existing item, updates it in place (preserving completion unless done:false is given). Returns the saved item."
     )]
     fn todo_add(&self, Parameters(a): Parameters<Add>) -> CallToolResult {
         let fields = serde_json::to_value(&a).expect("arguments serialize");
-        answer(self.store.create(&fields).map(|t| full(&t)))
+        answer(self.store.create(&fields).map(|r| full(&r.into_todo())))
     }
 
     #[tool(
-        description = "Change fields of a ToDo. Omitted fields stay; url/due/source null clears; body replaces the plain-text memo; done:false reopens."
+        description = "Change fields of a ToDo. Omitted fields stay; url/due/source/external_key null clears; body replaces the plain-text memo; done:false reopens."
     )]
     fn todo_update(&self, Parameters(a): Parameters<Update>) -> CallToolResult {
         let id = a.id.clone();

@@ -2,7 +2,7 @@
 //! serializes read-modify-write; each file replacement is atomic.
 use crate::{
     Error,
-    todo::{self, Todo},
+    todo::{self, ListFilter, Todo},
 };
 use serde_json::Value;
 use std::{
@@ -12,6 +12,20 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
+
+pub enum UpsertOutcome {
+    Created(Todo),
+    Updated(Todo),
+}
+
+impl UpsertOutcome {
+    #[must_use]
+    pub fn into_todo(self) -> Todo {
+        match self {
+            Self::Created(todo) | Self::Updated(todo) => todo,
+        }
+    }
+}
 
 pub struct Store {
     dir: PathBuf,
@@ -103,15 +117,21 @@ impl Store {
         result
     }
 
-    /// `done: None` lists everything, open items first.
-    pub fn list(&self, done: Option<bool>) -> Result<Vec<Todo>, Error> {
-        let _guard = self.guard();
+    fn load_all(&self) -> Result<Vec<Todo>, Error> {
         let mut todos = self
             .files()?
             .into_iter()
             .map(|(id, text)| todo::parse_document(&id, &text))
             .collect::<Result<Vec<_>, _>>()?;
-        todos.retain(|t| done.is_none_or(|done| t.meta.done_at.is_some() == done));
+        todos.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(todos)
+    }
+
+    /// List to-dos matching all active filter fields, open items first.
+    pub fn list(&self, filter: &ListFilter) -> Result<Vec<Todo>, Error> {
+        let _guard = self.guard();
+        let mut todos = self.load_all()?;
+        todos.retain(|t| t.matches(filter));
         todo::sort(&mut todos);
         Ok(todos)
     }
@@ -121,9 +141,29 @@ impl Store {
         self.read(id)
     }
 
-    pub fn create(&self, fields: &Value) -> Result<Todo, Error> {
-        if fields.get("title").is_none() {
+    pub fn create(&self, fields: &Value) -> Result<UpsertOutcome, Error> {
+        let Some(object) = fields.as_object() else {
+            return Err(Error::Invalid("fields must be a JSON object".into()));
+        };
+        if !object.contains_key("title") {
             return Err(Error::Invalid("title is required".into()));
+        }
+        let external_key = match object.get("external_key") {
+            Some(value) => todo::parse_external_key(value)?,
+            None => None,
+        };
+        let _guard = self.guard();
+        if let Some(ref key) = external_key
+            && let Some(mut existing) = self
+                .load_all()?
+                .into_iter()
+                .find(|t| t.meta.external_key.as_deref() == Some(key.as_str()))
+        {
+            let changed = todo::apply(&mut existing, fields, &now())?;
+            if changed {
+                self.write(&existing)?;
+            }
+            return Ok(UpsertOutcome::Updated(existing));
         }
         let now = now();
         let mut todo = Todo {
@@ -133,6 +173,7 @@ impl Store {
                 url: None,
                 due: None,
                 source: None,
+                external_key: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 done_at: None,
@@ -141,16 +182,26 @@ impl Store {
             body: String::new(),
         };
         todo::apply(&mut todo, fields, &now)?;
-        let _guard = self.guard();
         self.write(&todo)?;
-        Ok(todo)
+        Ok(UpsertOutcome::Created(todo))
     }
 
     pub fn update(&self, id: &str, fields: &Value) -> Result<Todo, Error> {
         let _guard = self.guard();
         let mut todo = self.read(id)?;
-        todo::apply(&mut todo, fields, &now())?;
-        self.write(&todo)?;
+        let changed = todo::apply(&mut todo, fields, &now())?;
+        if let Some(ref key) = todo.meta.external_key
+            && self.load_all()?.into_iter().any(|other| {
+                other.id != id && other.meta.external_key.as_deref() == Some(key.as_str())
+            })
+        {
+            return Err(Error::Duplicate(format!(
+                "external_key already exists: {key}"
+            )));
+        }
+        if changed {
+            self.write(&todo)?;
+        }
         Ok(todo)
     }
 
