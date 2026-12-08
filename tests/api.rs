@@ -1,13 +1,11 @@
 //! HTTP and MCP share one Markdown directory; every test uses its own temp dir.
 use axum::{
-    Json, Router,
+    Router,
     body::{Body, to_bytes},
     http::{HeaderMap, Request, StatusCode},
-    routing::post,
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
-use todo_list::{app, app_with_notifier, notify::Notifier, store::Store};
+use todo_list::{app, store::Store};
 use tower::ServiceExt;
 
 fn server() -> (tempfile::TempDir, Router) {
@@ -227,12 +225,15 @@ async fn ui_health_and_unknown_api_routes() {
         send(&app, "GET", "/api/health", None).await.1,
         json!({"status":"ok"})
     );
-    for uri in ["/api", "/api/", "/api/missing"] {
-        assert_eq!(
-            send(&app, "GET", uri, None).await.0,
-            StatusCode::NOT_FOUND,
-            "{uri}"
-        );
+    for (method, uri) in [
+        ("GET", "/api"),
+        ("GET", "/api/"),
+        ("GET", "/api/missing"),
+        ("POST", "/api/notify"),
+    ] {
+        let (status, body) = send(&app, method, uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        assert_eq!(body["code"], "not_found", "{method} {uri}");
     }
 }
 
@@ -409,172 +410,6 @@ async fn mcp_reports_invalid_arguments_as_tool_errors() {
     assert_eq!(rejected["structuredContent"]["code"], "invalid");
     let missing = call(&app, &session, "todo_get", json!({"id":"missing"})).await;
     assert_eq!(missing["structuredContent"]["code"], "not_found");
-}
-
-async fn mock_webhook(status: StatusCode) -> (String, Arc<Mutex<Vec<Value>>>) {
-    let received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = received.clone();
-    let router = Router::new().route(
-        "/secret-token-xyz",
-        post(move |Json(payload): Json<Value>| {
-            let sink = sink.clone();
-            async move {
-                sink.lock().expect("lock webhook sink").push(payload);
-                status
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock webhook listener");
-    let addr = listener.local_addr().expect("read mock webhook addr");
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    (format!("http://{addr}/secret-token-xyz"), received)
-}
-
-#[tokio::test]
-async fn notify_reports_unconfigured_empty_and_sent() {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let store = Store::open(dir.path().join("todos")).expect("open store");
-    let unconfigured = app(store);
-    let _ = send(
-        &unconfigured,
-        "POST",
-        "/api/todos",
-        Some(json!({"title":"朝の確認"})),
-    )
-    .await;
-    let (status, body) = send(&unconfigured, "POST", "/api/notify", None).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "unconfigured notify should return 200: {body}"
-    );
-    assert_eq!(
-        body,
-        json!({"status": "unconfigured", "count": 1}),
-        "unconfigured response must report status and open count"
-    );
-
-    let (ok_url, received) = mock_webhook(StatusCode::NO_CONTENT).await;
-    let dir2 = tempfile::tempdir().expect("create temp dir");
-    let store2 = Store::open(dir2.path().join("todos")).expect("open store");
-    let configured = app_with_notifier(store2, Notifier::new(Some(ok_url)));
-
-    // Completed items do not trigger a Discord post.
-    let _ = send(
-        &configured,
-        "POST",
-        "/api/todos",
-        Some(json!({"title":"完了済み","done":true})),
-    )
-    .await;
-    let (status, body) = send(&configured, "POST", "/api/notify", None).await;
-    assert_eq!(status, StatusCode::OK, "empty notify should return 200");
-    assert_eq!(
-        body,
-        json!({"status": "empty", "count": 0}),
-        "zero open items should return empty without posting"
-    );
-    assert!(
-        received.lock().expect("lock received").is_empty(),
-        "zero open items must not call Discord webhook"
-    );
-
-    // Open items are sent once to the webhook in sorted order.
-    let _ = send(
-        &configured,
-        "POST",
-        "/api/todos",
-        Some(json!({"title":"ゴミ出し"})),
-    )
-    .await;
-    let _ = send(
-        &configured,
-        "POST",
-        "/api/todos",
-        Some(json!({"title":"書類提出","due":"2026-12-10","url":"https://example.com/doc"})),
-    )
-    .await;
-    let (status, body) = send(&configured, "POST", "/api/notify", None).await;
-    assert_eq!(status, StatusCode::OK, "sent notify should return 200");
-    assert_eq!(
-        body,
-        json!({"status": "sent", "count": 2}),
-        "sent response must report open count"
-    );
-    let sent = received.lock().expect("lock received").clone();
-    assert_eq!(sent.len(), 1, "webhook must be called exactly once");
-    let content = sent[0]["content"]
-        .as_str()
-        .expect("payload has content string");
-    assert_eq!(
-        content,
-        "未完了のToDo（2件）\n- 書類提出（期限: 2026-12-10） <https://example.com/doc>\n- ゴミ出し",
-        "payload content must list only open items in sorted order"
-    );
-}
-
-#[tokio::test]
-async fn notify_reports_discord_failures_without_leaking_token() {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let store = Store::open(dir.path().join("todos")).expect("open store");
-    let (err_url, _) = mock_webhook(StatusCode::INTERNAL_SERVER_ERROR).await;
-    let failing = app_with_notifier(store, Notifier::new(Some(err_url)));
-    let _ = send(
-        &failing,
-        "POST",
-        "/api/todos",
-        Some(json!({"title":"確認"})),
-    )
-    .await;
-    let (status, body) = send(&failing, "POST", "/api/notify", None).await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_GATEWAY,
-        "Discord HTTP error should return 502: {body}"
-    );
-    assert_eq!(
-        body["code"], "notify_failed",
-        "Discord error code must be notify_failed"
-    );
-    assert!(
-        !body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("secret-token-xyz"),
-        "error must not leak webhook token: {body}"
-    );
-
-    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port");
-    let dead_addr = dead_listener.local_addr().expect("read ephemeral addr");
-    drop(dead_listener);
-    let store2 = Store::open(dir.path().join("todos")).expect("reopen store");
-    let unreachable = app_with_notifier(
-        store2,
-        Notifier::new(Some(format!("http://{dead_addr}/secret-token-xyz"))),
-    );
-    let (status, body) = send(&unreachable, "POST", "/api/notify", None).await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_GATEWAY,
-        "unreachable webhook should return 502: {body}"
-    );
-    assert_eq!(
-        body["code"], "notify_failed",
-        "transport failure code must be notify_failed"
-    );
-    assert!(
-        !body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("secret-token-xyz"),
-        "transport error must not leak webhook token: {body}"
-    );
 }
 
 #[tokio::test]

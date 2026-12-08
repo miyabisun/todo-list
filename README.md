@@ -42,7 +42,6 @@ All settings are optional and read at startup.
 | `APP_DATA_DIR` | `data/todos` (image: `/app/data/todos`) | Directory of to-do files, relative to the working directory. Created when missing. A blank value fails startup. |
 | `PORT` | `3000` | TCP port from 1 to 65535. Invalid values fail startup. The server listens on `0.0.0.0`. |
 | `LOG_LEVEL` | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace`. Anything else means `info`. |
-| `DISCORD_WEBHOOK_URL` | unset | Optional Discord webhook URL (`https://discord.com/api/webhooks/...` or `discord://<token>@<id>`). Unset or blank disables `POST /api/notify`. Invalid values fail startup. |
 
 ## To-do files
 
@@ -87,11 +86,10 @@ Each write replaces one file atomically. Run only one server per directory.
 | `PATCH /api/todos/{id}` | Change any of `title`, `url`, `due`, `source`, `external_key`, `body`, `done`. `null` clears `url`, `due`, `source` or `external_key`; `done: true` completes, `done: false` reopens. Assigning another item's `external_key` returns 409 `duplicate`. |
 | `DELETE /api/todos/{id}` | Remove the file. Returns 204. |
 | `GET /api/snapshot` | `{"files": {"<id>.md": "<file text>"}}`, read under the write lock for backups. |
-| `POST /api/notify` | Send open to-dos to `DISCORD_WEBHOOK_URL`. Returns `{"status": "sent" \| "empty" \| "unconfigured", "count": N}` (200), or 502 `notify_failed` if Discord fails. |
 | `GET /healthz`, `GET /api/health` | `ok` and `{"status":"ok"}`. |
 
 Requests with a body use `Content-Type: application/json`. Errors return
-`{"error": "...", "code": "invalid" | "not_found" | "duplicate" | "io" | "notify_failed"}` with status 400, 404, 409, 500 or 502.
+`{"error": "...", "code": "invalid" | "not_found" | "duplicate" | "io"}` with status 400, 404, 409 or 500.
 Unknown or read-only fields (`id`, timestamps) are rejected, and nothing is written.
 
 ## MCP

@@ -29,8 +29,6 @@ RUN cargo build --locked --release
 
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
-  && rm -rf /var/lib/apt/lists/*
 COPY --from=backend /app/target/release/todo-list /usr/local/bin/todo-list
 # One Markdown file per to-do below APP_DATA_DIR; the runtime user owns /app/data.
 RUN install -d -o 10001 -g 10001 /app/data
