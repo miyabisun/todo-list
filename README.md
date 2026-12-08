@@ -53,6 +53,7 @@ Hand-written files work too when their name is 1–128 letters, digits, `-` or `
 title: Return the library book
 url: https://example.com/loans
 due: 2026-10-01
+remind_at: 2026-10-01T09:00
 source: readme
 created_at: 2026-09-26T07:00:00.000Z
 updated_at: 2026-09-26T07:00:00.000Z
@@ -66,6 +67,7 @@ Optional short plain-text memo.
 | `title` | Required. One non-blank line. |
 | `url` | Optional `http://` or `https://` link the user taps to act. Other schemes are rejected. |
 | `due` | Optional due date, `YYYY-MM-DD`. |
+| `remind_at` | Optional local reminder date and time, `YYYY-MM-DDTHH:MM`. Omitted when unset. |
 | `source` | Optional name of the app or agent that registered it. |
 | `external_key` | Optional deterministic key (1–200 single-line characters) for idempotent upsert. Unique across files and omitted when unset. |
 | `done_at` | `null` while open; the completion time once done. Completing again keeps the first time. |
@@ -81,9 +83,9 @@ Each write replaces one file atomically. Run only one server per directory.
 | Request | Result |
 | --- | --- |
 | `GET /api/todos` | All to-dos: open ones by due date (undated last, then oldest first), then done ones (newest first). Filter with `?done=false\|true`, `?source=` (exact), `?external_key=` (exact), and `?q=` (case-insensitive substring across `title`, `body`, `source`, `external_key`), combined with AND. |
-| `POST /api/todos` | Create or upsert from `{title, url?, due?, source?, external_key?, body?, done?}`. Returns 201 for a new item, or 200 when updating an existing item with the same `external_key` in place (preserving `updated_at` if nothing changed, and preserving completion unless `done: false` is explicitly sent). |
+| `POST /api/todos` | Create or upsert from `{title, url?, due?, remind_at?, source?, external_key?, body?, done?}`. Returns 201 for a new item, or 200 when updating an existing item with the same `external_key` in place (preserving `updated_at` if nothing changed, and preserving completion unless `done: false` is explicitly sent). |
 | `GET /api/todos/{id}` | One to-do, including `body`. |
-| `PATCH /api/todos/{id}` | Change any of `title`, `url`, `due`, `source`, `external_key`, `body`, `done`. `null` clears `url`, `due`, `source` or `external_key`; `done: true` completes, `done: false` reopens. Assigning another item's `external_key` returns 409 `duplicate`. |
+| `PATCH /api/todos/{id}` | Change any of `title`, `url`, `due`, `remind_at`, `source`, `external_key`, `body`, `done`. `null` clears `url`, `due`, `remind_at`, `source` or `external_key`; `done: true` completes, `done: false` reopens. Assigning another item's `external_key` returns 409 `duplicate`. |
 | `DELETE /api/todos/{id}` | Remove the file. Returns 204. |
 | `GET /api/snapshot` | `{"files": {"<id>.md": "<file text>"}}`, read under the write lock for backups. |
 | `GET /healthz`, `GET /api/health` | `ok` and `{"status":"ok"}`. |
@@ -102,9 +104,9 @@ claude mcp add --transport http todo-list http://127.0.0.1:3000/mcp
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `todo_list` | `done?` (default `false`), `source?`, `external_key?`, `q?`, `limit?` (1–200, default 50), `offset?` | `{todos, total, next_offset}`; entries include `external_key` and `updated_at`, omit the memo. |
+| `todo_list` | `done?` (default `false`), `source?`, `external_key?`, `q?`, `limit?` (1–200, default 50), `offset?` | `{todos, total, next_offset}`; entries include `remind_at`, `external_key` and `updated_at`, omit the memo. |
 | `todo_get` | `id` | The full to-do. |
-| `todo_add` | `title`, `url?`, `due?`, `source?`, `external_key?`, `body?`, `done?` | The saved to-do (upserts in place when `external_key` matches an existing item). |
+| `todo_add` | `title`, `url?`, `due?`, `remind_at?`, `source?`, `external_key?`, `body?`, `done?` | The saved to-do (upserts in place when `external_key` matches an existing item). |
 | `todo_update` | `id` plus fields as in `PATCH` | The saved to-do. |
 | `todo_complete` | `id` | The saved to-do with `done_at`. |
 

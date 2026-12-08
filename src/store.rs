@@ -172,6 +172,7 @@ impl Store {
                 title: String::new(),
                 url: None,
                 due: None,
+                remind_at: None,
                 source: None,
                 external_key: None,
                 created_at: now.clone(),

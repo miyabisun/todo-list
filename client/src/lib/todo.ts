@@ -3,6 +3,7 @@ export interface Todo {
   title: string;
   url: string | null;
   due: string | null;
+  remind_at?: string | null;
   source: string | null;
   created_at: string;
   updated_at: string;
@@ -14,6 +15,7 @@ export interface NewTodoForm {
   title: string;
   url: string;
   due: string;
+  remind_at: string;
   body: string;
 }
 
@@ -53,6 +55,22 @@ export function dueLabel(
   return { text: `${short(due, today)}まで`, overdue: false };
 }
 
+/** Local reminder datetime text (YYYY-MM-DDTHH:MM) formatted quietly for row metadata. */
+export function remindAtLabel(remindAt: string, today: string): string {
+  const [date, time] = remindAt.split("T");
+  if (!date || !time) {
+    return `通知: ${remindAt}`;
+  }
+  const [year, month, day] = parts(today);
+  if (date === today) {
+    return `通知: 今日 ${time}`;
+  }
+  if (date === localDate(new Date(year, month - 1, day + 1))) {
+    return `通知: 明日 ${time}`;
+  }
+  return `通知: ${short(date, today)} ${time}`;
+}
+
 /** Links are rendered only for http(s); anything else stays plain text. */
 export function safeUrl(url: string | null): string | null {
   return url && /^https?:\/\//i.test(url) ? url : null;
@@ -64,6 +82,8 @@ export function newTodoFields(form: NewTodoForm): Record<string, string> {
   const url = form.url.trim();
   if (url) fields.url = url;
   if (form.due) fields.due = form.due;
+  const remindAt = form.remind_at.trim();
+  if (remindAt) fields.remind_at = remindAt;
   if (form.body.trim()) fields.body = form.body;
   return fields;
 }

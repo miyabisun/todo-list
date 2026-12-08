@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import { dueLabel, safeUrl, type Todo } from "./todo";
+  import { dueLabel, remindAtLabel, safeUrl, type Todo } from "./todo";
 
   let {
     todo,
@@ -16,6 +16,9 @@
 
   let href = $derived(safeUrl(todo.url));
   let due = $derived(todo.due ? dueLabel(todo.due, today) : null);
+  let remindAt = $derived(
+    todo.remind_at ? remindAtLabel(todo.remind_at, today) : null,
+  );
 </script>
 
 <li class="todo" data-done={todo.done_at ? "true" : "false"}>
@@ -35,10 +38,13 @@
     {:else}
       <span class="title">{todo.title}</span>
     {/if}
-    {#if due || todo.source}
+    {#if due || remindAt || todo.source}
       <p class="meta">
         {#if due}
           <span class:overdue={due.overdue && !todo.done_at}>{due.text}</span>
+        {/if}
+        {#if remindAt}
+          <span>{remindAt}</span>
         {/if}
         {#if todo.source}
           <span>登録: {todo.source}</span>
@@ -117,6 +123,7 @@
     margin: 2px 0 0
     color: var(--c-muted)
     font-size: var(--fs-xs)
+    font-variant-numeric: tabular-nums
     line-height: 1.4
 
   .overdue

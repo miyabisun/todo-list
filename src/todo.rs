@@ -10,6 +10,8 @@ pub struct Meta {
     pub url: Option<String>,
     #[serde(default)]
     pub due: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +116,11 @@ fn is_date(text: &str) -> bool {
     text.len() == 10 && time::Date::parse(text, format).is_ok()
 }
 
+fn is_local_datetime(text: &str) -> bool {
+    let format = time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]");
+    text.len() == 16 && time::PrimitiveDateTime::parse(text, format).is_ok()
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ListFilter {
     pub done: Option<bool>,
@@ -208,6 +215,14 @@ pub fn apply(todo: &mut Todo, fields: &Value, now: &str) -> Result<bool, Error> 
             "external_key" => next.meta.external_key = parse_external_key(value)?,
             "url" => next.meta.url = optional(key, value, is_web_url, "an http(s) URL")?,
             "due" => next.meta.due = optional(key, value, is_date, "a YYYY-MM-DD date")?,
+            "remind_at" => {
+                next.meta.remind_at = optional(
+                    key,
+                    value,
+                    is_local_datetime,
+                    "a YYYY-MM-DDTHH:MM local datetime",
+                )?;
+            }
             "body" => {
                 next.body = value
                     .as_str()
@@ -266,6 +281,7 @@ mod tests {
                 title: "placeholder".into(),
                 url: None,
                 due: None,
+                remind_at: None,
                 source: None,
                 external_key: None,
                 created_at: "2026-01-01T00:00:00Z".into(),
@@ -600,5 +616,61 @@ mod tests {
             external_key: Some("home-butler:moneytree-sync".into()),
             q: Some("balance".into()),
         }));
+    }
+
+    #[test]
+    fn remind_at_round_trips_and_omits_when_none() {
+        let legacy = "---\ntitle: legacy\ncreated_at: c\nupdated_at: u\n---\n";
+        let todo = parse_document("a", legacy).unwrap();
+        assert_eq!(todo.meta.remind_at, None);
+        let rendered = render_document(&todo).unwrap();
+        assert!(
+            !rendered.contains("remind_at"),
+            "None remind_at must be omitted from YAML: {rendered}"
+        );
+
+        let with_remind =
+            "---\ntitle: lunch\nremind_at: 2026-12-09T12:00\ncreated_at: c\nupdated_at: u\n---\n";
+        let todo = parse_document("b", with_remind).unwrap();
+        assert_eq!(todo.meta.remind_at.as_deref(), Some("2026-12-09T12:00"));
+        let again = parse_document("b", &render_document(&todo).unwrap()).unwrap();
+        assert_eq!(again, todo);
+    }
+
+    #[test]
+    fn remind_at_validation_and_clearing() {
+        let mut todo = applied(&json!({"remind_at": "2026-12-09T12:00"})).unwrap();
+        assert_eq!(todo.meta.remind_at.as_deref(), Some("2026-12-09T12:00"));
+
+        apply(&mut todo, &json!({"remind_at": "2028-02-29T00:00"}), "t2").unwrap();
+        assert_eq!(todo.meta.remind_at.as_deref(), Some("2028-02-29T00:00"));
+
+        apply(&mut todo, &json!({"remind_at": "2026-12-31T23:59"}), "t3").unwrap();
+        assert_eq!(todo.meta.remind_at.as_deref(), Some("2026-12-31T23:59"));
+
+        let changed = apply(&mut todo, &json!({"remind_at": "2026-12-31T23:59"}), "t4").unwrap();
+        assert!(!changed, "identical remind_at should report no change");
+
+        apply(&mut todo, &json!({"remind_at": null}), "t5").unwrap();
+        assert_eq!(todo.meta.remind_at, None);
+
+        for bad in [
+            json!({"remind_at": ""}),
+            json!({"remind_at": "2026-12-09"}),
+            json!({"remind_at": "2026-12-09 12:00"}),
+            json!({"remind_at": "2026-12-09T25:00"}),
+            json!({"remind_at": "2026-12-09T24:00"}),
+            json!({"remind_at": "2026-12-09T12:60"}),
+            json!({"remind_at": "2026-02-30T12:00"}),
+            json!({"remind_at": "2026-12-09T12:00:00"}),
+            json!({"remind_at": "2026-12-09T12:00Z"}),
+            json!({"remind_at": "2026-2-9T9:00"}),
+            json!({"remind_at": 123}),
+            json!({"remind_at": true}),
+        ] {
+            let before = todo.clone();
+            assert!(apply(&mut todo, &bad, "now").is_err(), "{bad}");
+            assert_eq!(todo, before, "{bad}");
+        }
     }
 }

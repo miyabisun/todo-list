@@ -22,7 +22,8 @@ use std::sync::Arc;
 const INSTRUCTIONS: &str = "A list of things the human user must do by hand. \
 When the user asks to add something to their ToDo, call todo_add with a short, easy-to-read \
 one-line title (do not pack in details, notes, or version numbers), an optional http/https url \
-the user can tap to act, an optional due date (YYYY-MM-DD), an optional short source name, \
+the user can tap to act, an optional due date (YYYY-MM-DD), an optional local reminder datetime \
+remind_at (YYYY-MM-DDTHH:MM), an optional short source name, \
 and an optional plain-text body (leave empty by default; only add 1-3 short lines without \
 Markdown syntax when really needed). \
 Use todo_list/todo_get to read, todo_update to edit, todo_complete when it is done.";
@@ -62,6 +63,9 @@ pub struct Add {
     /// Due date as YYYY-MM-DD.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    /// Local reminder datetime as YYYY-MM-DDTHH:MM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<String>,
     /// Optional short name of who registered it (e.g. app or agent name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -94,6 +98,10 @@ pub struct Update {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Option<String>")]
     pub due: Option<Value>,
+    /// YYYY-MM-DDTHH:MM local datetime; null clears the reminder.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "Option<String>")]
+    pub remind_at: Option<Value>,
     /// Optional short name; null clears the source.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Option<String>")]
@@ -115,6 +123,7 @@ impl Update {
             ("title", self.title.map(Value::from)),
             ("url", self.url),
             ("due", self.due),
+            ("remind_at", self.remind_at),
             ("source", self.source),
             ("external_key", self.external_key),
             ("body", self.body.map(Value::from)),
@@ -151,6 +160,7 @@ fn brief(todo: &Todo) -> Value {
         "title": todo.meta.title,
         "url": todo.meta.url,
         "due": todo.meta.due,
+        "remind_at": todo.meta.remind_at,
         "source": todo.meta.source,
         "external_key": todo.meta.external_key,
         "updated_at": todo.meta.updated_at,
@@ -214,7 +224,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Change fields of a ToDo. Omitted fields stay; url/due/source/external_key null clears; body replaces the plain-text memo; done:false reopens."
+        description = "Change fields of a ToDo. Omitted fields stay; url/due/remind_at/source/external_key null clears; body replaces the plain-text memo; done:false reopens."
     )]
     fn todo_update(&self, Parameters(a): Parameters<Update>) -> CallToolResult {
         let id = a.id.clone();

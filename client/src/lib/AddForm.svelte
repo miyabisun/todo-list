@@ -7,6 +7,7 @@
   let title = $state("");
   let url = $state("");
   let due = $state("");
+  let remindAt = $state("");
   let body = $state("");
   let sending = $state(false);
   let failure = $state("");
@@ -19,10 +20,13 @@
     sending = true;
     failure = "";
     try {
-      await addTodo(newTodoFields({ title, url, due, body }));
+      await addTodo(
+        newTodoFields({ title, url, due, remind_at: remindAt, body }),
+      );
       title = "";
       url = "";
       due = "";
+      remindAt = "";
       body = "";
       await onadded();
     } catch (error) {
@@ -49,7 +53,7 @@
     </button>
   </div>
   <details class="more">
-    <summary>リンク・期日・メモ</summary>
+    <summary>リンク・期日・通知・メモ</summary>
     <div class="fields">
       <label for="new-url">リンク</label>
       <input
@@ -63,6 +67,8 @@
       />
       <label for="new-due">期日</label>
       <input id="new-due" type="date" bind:value={due} />
+      <label for="new-remind-at">通知日時</label>
+      <input id="new-remind-at" type="datetime-local" bind:value={remindAt} />
       <label for="new-body">メモ</label>
       <textarea id="new-body" rows="3" bind:value={body}></textarea>
     </div>

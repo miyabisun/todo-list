@@ -30,6 +30,7 @@ const TODOS = [
   todo("linked", {
     url: "https://example.com/form",
     due: "2000-01-01",
+    remind_at: "2000-01-01T12:00",
     source: "example-agent",
     body: "持ち物: 架空の書類",
   }),
@@ -85,6 +86,7 @@ describe("Home", () => {
     expect(screen.getAllByRole("link")).toHaveLength(1);
     expect(screen.getByText("架空の用事 unsafe").closest("a")).toBeNull();
     expect(screen.getByText("期限切れ 2000/1/1")).toBeTruthy();
+    expect(screen.getByText("通知: 2000/1/1 12:00")).toBeTruthy();
     expect(screen.getByText("登録: example-agent")).toBeTruthy();
     expect(
       screen.getByText("持ち物: 架空の書類").closest("details"),
@@ -166,6 +168,9 @@ describe("Home", () => {
     await fireEvent.input(screen.getByLabelText("期日"), {
       target: { value: "2026-10-01" },
     });
+    await fireEvent.input(screen.getByLabelText("通知日時"), {
+      target: { value: "2026-10-01T12:00" },
+    });
     await fireEvent.submit(title.closest("form")!);
 
     await waitFor(() =>
@@ -176,9 +181,13 @@ describe("Home", () => {
       title: "架空の予約",
       url: "https://example.com/reserve",
       due: "2026-10-01",
+      remind_at: "2026-10-01T12:00",
     });
     expect((title as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("リンク") as HTMLInputElement).value).toBe(
+      "",
+    );
+    expect((screen.getByLabelText("通知日時") as HTMLInputElement).value).toBe(
       "",
     );
   });
@@ -242,7 +251,7 @@ describe("Home", () => {
 
     const title = screen.getByRole("textbox", { name: "新しい ToDo" });
     await fireEvent.input(title, { target: { value: "架空の書類を受け取る" } });
-    const more = screen.getByText("リンク・期日・メモ");
+    const more = screen.getByText("リンク・期日・通知・メモ");
     await fireEvent.click(more);
     expect(more.closest("details")!.open).toBe(true);
     await fireEvent.input(screen.getByLabelText("リンク"), {
@@ -298,7 +307,7 @@ describe("Home", () => {
     await loaded();
     const title = screen.getByRole("textbox", { name: "新しい ToDo" });
     await fireEvent.input(title, { target: { value: "架空のリンク違い" } });
-    await fireEvent.click(screen.getByText("リンク・期日・メモ"));
+    await fireEvent.click(screen.getByText("リンク・期日・通知・メモ"));
     const link = screen.getByLabelText("リンク") as HTMLInputElement;
     await fireEvent.input(link, {
       target: { value: "ftp://example.com/file" },

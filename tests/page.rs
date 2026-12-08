@@ -72,9 +72,17 @@ const TESTS: &[Test] = &[
         "1280x720: the list flows with the page in each theme",
         list_flows_1280x720
     ),
+    readonly_test!(
+        "1440x900: the list flows with the page in each theme",
+        list_flows_1440x900
+    ),
     mutating_test!(
         "keyboard adds an item and focus stays visible",
         keyboard_adds_an_item
+    ),
+    mutating_test!(
+        "adds an item with remind_at and displays it",
+        adds_item_with_remind_at
     ),
 ];
 
@@ -94,8 +102,9 @@ const SEED_JS: &str = "
       { title: '架空の申込書を提出する', url: 'https://example.com/apply', due: day(-2),
         source: 'example-agent', body: '控えを保存する\\n2行目のメモ' },
       { title: '架空の予約を確認する', url: 'https://example.com/reserve', due: day(0),
-        source: 'example-app' },
-      { title: '架空の請求書を払う', url: 'https://example.com/pay', due: day(1) },
+        remind_at: `${day(0)}T18:00`, source: 'example-app' },
+      { title: '架空の請求書を払う', url: 'https://example.com/pay', due: day(1),
+        remind_at: `${day(1)}T12:00` },
       { title: 'L'.repeat(120), due: day(30) },
       ...Array.from({ length: 10 }, (_, i) => ({
         title: `架空の用事 ${i + 1}`,
@@ -195,6 +204,7 @@ const LIST_JS: &str = "
     if (todo.state() !== 'success' || todo.items().length === 0) return null;
     const cards = todo.items().map((item) => item.getBoundingClientRect());
     const overdue = todo.text(/^期限切れ /);
+    const reminder = todo.text('通知: 今日 18:00');
     const link = todo.one('link', /^架空の申込書を提出する/);
     return {
       firstTop: cards[0].top,
@@ -202,6 +212,7 @@ const LIST_JS: &str = "
       documentWidth: document.documentElement.scrollWidth,
       background: getComputedStyle(document.body).backgroundColor,
       overdue: overdue && getComputedStyle(overdue).color,
+      reminder: reminder && reminder.textContent,
       link: link && todo.box(link),
     };";
 
@@ -226,6 +237,10 @@ async fn list_flows_at(page: &Page, server: &Server, width: u32, height: u32, le
         };
         assert_eq!(list["background"], background, "{look}: the background");
         assert_eq!(list["overdue"], overdue, "{look}: the colour of 期限切れ");
+        assert_eq!(
+            list["reminder"], "通知: 今日 18:00",
+            "{look}: reminder datetime is shown in the list"
+        );
         let first = list["firstTop"].as_f64().unwrap();
         assert!(first <= 200.0, "{look}: the first item is at {first}px");
         let visible = list["visible"].as_u64().unwrap();
@@ -241,6 +256,36 @@ async fn list_flows_at(page: &Page, server: &Server, width: u32, height: u32, le
             "{look}: a link is {link_width} by {link_height}px"
         );
         page.shot(&format!("list-{width}-{theme}")).await;
+
+        // Open optional fields and verify the remind_at input fits without horizontal overflow.
+        let open_form = page
+            .js(
+                "const details = document.querySelector('details.more');
+                 details.open = true;
+                 const input = document.getElementById('new-remind-at');
+                 const rect = input.getBoundingClientRect();
+                 return {
+                   type: input.type,
+                   width: rect.width,
+                   right: rect.right,
+                   documentWidth: document.documentElement.scrollWidth,
+                 };",
+                Value::Null,
+            )
+            .await;
+        assert_eq!(
+            open_form["type"], "datetime-local",
+            "{look}: remind_at input must be datetime-local"
+        );
+        assert_eq!(
+            open_form["documentWidth"], width,
+            "{look}: open form spills sideways"
+        );
+        assert!(
+            open_form["right"].as_f64().unwrap() <= f64::from(width),
+            "{look}: remind_at input overflows viewport right edge"
+        );
+        page.shot(&format!("form-{width}-{theme}")).await;
     }
 }
 
@@ -254,6 +299,10 @@ async fn list_flows_320x640(page: Arc<Page>, server: Arc<Server>) {
 
 async fn list_flows_1280x720(page: Arc<Page>, server: Arc<Server>) {
     list_flows_at(&page, &server, 1280, 720, 6).await;
+}
+
+async fn list_flows_1440x900(page: Arc<Page>, server: Arc<Server>) {
+    list_flows_at(&page, &server, 1440, 900, 7).await;
 }
 
 async fn keyboard_adds_an_item(page: Arc<Page>, server: Arc<Server>) {
@@ -280,6 +329,38 @@ async fn keyboard_adds_an_item(page: Arc<Page>, server: Arc<Server>) {
     page.until(
         "the item is listed and the field is empty",
         "return todo.text('架空の電話をかける') !== null && todo.field().value === '';",
+        Value::Null,
+    )
+    .await;
+}
+
+async fn adds_item_with_remind_at(page: Arc<Page>, server: Arc<Server>) {
+    page.look("light", 375, 812).await;
+    page.open(&server.url("/")).await;
+    page.until(
+        "the list is loaded",
+        "return todo.state() === 'success';",
+        Value::Null,
+    )
+    .await;
+    page.js(
+        "const details = document.querySelector('details.more');
+         details.open = true;
+         const title = todo.field();
+         title.value = '架空の昼リマインド';
+         title.dispatchEvent(new Event('input', { bubbles: true }));
+         const remind = document.getElementById('new-remind-at');
+         remind.value = '2027-01-15T12:00';
+         remind.dispatchEvent(new Event('input', { bubbles: true }));
+         todo.one('button', '追加').click();",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "the new item with remind_at is listed and input cleared",
+        "return todo.text('架空の昼リマインド') !== null
+             && todo.text('通知: 2027/1/15 12:00') !== null
+             && document.getElementById('new-remind-at').value === '';",
         Value::Null,
     )
     .await;

@@ -854,3 +854,183 @@ async fn mcp_external_key_uniqueness_clearing_and_list_filters() {
         "todo_list entry includes updated_at"
     );
 }
+
+#[tokio::test]
+async fn http_remind_at_create_update_clear_and_rejects_invalid() {
+    let (dir, app) = server();
+
+    // Create with remind_at
+    let (status, created) = send(
+        &app,
+        "POST",
+        "/api/todos",
+        Some(json!({
+            "title": "明日の昼に連絡する",
+            "remind_at": "2026-12-09T12:00"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "POST with remind_at returns 201"
+    );
+    let id = created["id"].as_str().expect("id string").to_owned();
+    assert_eq!(created["remind_at"], "2026-12-09T12:00");
+
+    let file = std::fs::read_to_string(dir.path().join("todos").join(format!("{id}.md")))
+        .expect("read md");
+    assert!(
+        file.contains("remind_at: 2026-12-09T12:00\n"),
+        "frontmatter stores remind_at: {file}"
+    );
+
+    // GET list & single item include remind_at
+    let (status, listed) = send(&app, "GET", "/api/todos", None).await;
+    assert_eq!(status, StatusCode::OK, "GET /api/todos succeeds");
+    assert_eq!(listed[0]["remind_at"], "2026-12-09T12:00");
+
+    let (status, fetched) = send(&app, "GET", &format!("/api/todos/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "GET /api/todos/{{id}} succeeds");
+    assert_eq!(fetched["remind_at"], "2026-12-09T12:00");
+
+    // PATCH updates remind_at
+    let (status, updated) = send(
+        &app,
+        "PATCH",
+        &format!("/api/todos/{id}"),
+        Some(json!({"remind_at": "2026-12-10T09:30"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH remind_at succeeds");
+    assert_eq!(updated["remind_at"], "2026-12-10T09:30");
+
+    // Invalid remind_at on PATCH is rejected with 400 and leaves item unchanged
+    let (status, error) = send(
+        &app,
+        "PATCH",
+        &format!("/api/todos/{id}"),
+        Some(json!({"remind_at": "2026-12-09T25:00"})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "invalid remind_at returns 400"
+    );
+    assert_eq!(error["code"], "invalid");
+    let (_, still) = send(&app, "GET", &format!("/api/todos/{id}"), None).await;
+    assert_eq!(still["remind_at"], "2026-12-10T09:30");
+
+    // PATCH with null clears remind_at and omits it from YAML
+    let (status, cleared) = send(
+        &app,
+        "PATCH",
+        &format!("/api/todos/{id}"),
+        Some(json!({"remind_at": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH remind_at null succeeds");
+    assert!(
+        cleared.get("remind_at").is_none(),
+        "cleared remind_at is omitted from JSON: {cleared}"
+    );
+    let file = std::fs::read_to_string(dir.path().join("todos").join(format!("{id}.md")))
+        .expect("read md");
+    assert!(
+        !file.contains("remind_at"),
+        "cleared remind_at is omitted from YAML: {file}"
+    );
+
+    // Invalid remind_at on POST is rejected with 400 without writing a file
+    for bad in [
+        "2026-12-09T25:00",
+        "2026-02-30T12:00",
+        "2026-12-09",
+        "2026-12-09T12:00:00",
+    ] {
+        let (status, error) = send(
+            &app,
+            "POST",
+            "/api/todos",
+            Some(json!({"title": "bad", "remind_at": bad})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "POST bad remind_at={bad}");
+        assert_eq!(error["code"], "invalid", "POST bad remind_at={bad}");
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("todos"))
+            .expect("read dir")
+            .count(),
+        1,
+        "invalid POST must not write new files"
+    );
+}
+
+#[tokio::test]
+async fn mcp_remind_at_add_update_get_list_and_rejects_invalid() {
+    let (_dir, app) = server();
+    let session = session(&app).await;
+
+    let added = call(
+        &app,
+        &session,
+        "todo_add",
+        json!({"title": "昼に薬を飲む", "remind_at": "2026-12-09T12:00"}),
+    )
+    .await["structuredContent"]
+        .clone();
+    let id = added["id"].as_str().expect("id string").to_owned();
+    assert_eq!(added["remind_at"], "2026-12-09T12:00");
+
+    let got =
+        call(&app, &session, "todo_get", json!({"id": id})).await["structuredContent"].clone();
+    assert_eq!(got["remind_at"], "2026-12-09T12:00");
+
+    let listed = call(&app, &session, "todo_list", json!({})).await["structuredContent"].clone();
+    assert_eq!(listed["todos"][0]["remind_at"], "2026-12-09T12:00");
+
+    let updated = call(
+        &app,
+        &session,
+        "todo_update",
+        json!({"id": id, "remind_at": "2026-12-09T18:30"}),
+    )
+    .await["structuredContent"]
+        .clone();
+    assert_eq!(updated["remind_at"], "2026-12-09T18:30");
+
+    let cleared = call(
+        &app,
+        &session,
+        "todo_update",
+        json!({"id": id, "remind_at": null}),
+    )
+    .await["structuredContent"]
+        .clone();
+    assert!(
+        cleared.get("remind_at").is_none(),
+        "null clears remind_at via MCP"
+    );
+
+    let listed_after =
+        call(&app, &session, "todo_list", json!({})).await["structuredContent"].clone();
+    assert!(
+        listed_after["todos"][0]["remind_at"].is_null(),
+        "todo_list reports null after clearing remind_at"
+    );
+
+    let rejected = call(
+        &app,
+        &session,
+        "todo_add",
+        json!({"title": "bad", "remind_at": "2026-12-09T25:00"}),
+    )
+    .await;
+    assert_eq!(
+        rejected["isError"], true,
+        "invalid remind_at returns tool error"
+    );
+    assert_eq!(rejected["structuredContent"]["code"], "invalid");
+}
